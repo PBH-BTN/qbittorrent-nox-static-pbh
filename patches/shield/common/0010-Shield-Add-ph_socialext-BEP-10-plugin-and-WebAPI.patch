@@ -1,0 +1,936 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Thu, 10 Dec 2026 20:45:55 +0800
+Subject: [PATCH] Shield: Add ph_socialext BEP-10 plugin and WebAPI
+
+---
+ src/base/CMakeLists.txt                       |   2 +
+ .../bittorrent/nativetorrentextension.cpp     | 121 +++++++++-
+ src/base/bittorrent/peerinfo.cpp              |   9 +-
+ src/base/bittorrent/peerinfo.h                |   5 +-
+ src/base/bittorrent/session.h                 |   3 +
+ src/base/bittorrent/sessionimpl.cpp           |  10 +
+ src/base/bittorrent/sessionimpl.h             |   3 +
+ src/base/bittorrent/shieldstate.h             |  18 ++
+ src/base/bittorrent/socialext.cpp             | 227 ++++++++++++++++++
+ src/base/bittorrent/socialext.h               |  20 ++
+ src/base/bittorrent/torrentimpl.cpp           |  14 +-
+ src/base/http/request.h                       |   1 +
+ src/base/http/requestparser.cpp               |   6 +
+ src/webui/CMakeLists.txt                      |   2 +
+ src/webui/api/socialextcontroller.cpp         |  66 +++++
+ src/webui/api/socialextcontroller.h           |  30 +++
+ src/webui/api/synccontroller.cpp              |   2 +
+ src/webui/webapplication.cpp                  |  15 +-
+ src/webui/webapplication.h                    |   2 +
+ 19 files changed, 548 insertions(+), 8 deletions(-)
+ create mode 100644 src/base/bittorrent/socialext.cpp
+ create mode 100644 src/base/bittorrent/socialext.h
+ create mode 100644 src/webui/api/socialextcontroller.cpp
+ create mode 100644 src/webui/api/socialextcontroller.h
+
+diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
+index 197dca5..0d67670 100644
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -35,6 +35,7 @@ add_library(qbt_base STATIC
+     bittorrent/sessionstatus.h
+     bittorrent/sharelimits.h
+     bittorrent/shieldstate.h
++    bittorrent/socialext.h
+     bittorrent/speedmonitor.h
+     bittorrent/sslparameters.h
+     bittorrent/torrent.h
+@@ -156,6 +157,7 @@ add_library(qbt_base STATIC
+     bittorrent/nativesessionextension.cpp
+     bittorrent/nativetorrentextension.cpp
+     bittorrent/antileechmanager.cpp
++    bittorrent/socialext.cpp
+     bittorrent/peeraddress.cpp
+     bittorrent/peerinfo.cpp
+     bittorrent/portforwarderimpl.cpp
+diff --git a/src/base/bittorrent/nativetorrentextension.cpp b/src/base/bittorrent/nativetorrentextension.cpp
+index 9c537ff..511a1d5 100644
+--- a/src/base/bittorrent/nativetorrentextension.cpp
++++ b/src/base/bittorrent/nativetorrentextension.cpp
+@@ -30,9 +30,13 @@
+ 
+ #include <string>
+ #include <chrono>
++#include <iterator>
++
++#include <QtEndian>
+ 
+-#include <libtorrent/entry.hpp>
+ #include <libtorrent/bdecode.hpp>
++#include <libtorrent/bencode.hpp>
++#include <libtorrent/entry.hpp>
+ #include <libtorrent/error_code.hpp>
+ #include <libtorrent/peer_info.hpp>
+ #include <libtorrent/operations.hpp>
+@@ -41,6 +45,7 @@
+ #include <libtorrent/torrent_status.hpp>
+ 
+ #include "base/version.h"
++#include "socialext.h"
+ 
+ namespace
+ {
+@@ -84,6 +89,16 @@ namespace
+ 
+         bool on_extension_handshake(const lt::bdecode_node &handshake) override
+         {
++            const auto extensions = handshake.dict_find_dict("m");
++            if (extensions)
++            {
++                const auto id = extensions.dict_find_int("ph_socialext");
++                if (id)
++                {
++                    m_socialExtRemoteID = ((id.int_value() > 0) && (id.int_value() <= 255))
++                        ? static_cast<int>(id.int_value()) : 0;
++                }
++            }
+             const auto version = handshake.dict_find_string("v");
+             const auto raw = version ? version.string_value() : lt::string_view {};
+             m_rawClient = QByteArray(raw.data(), raw.size());
+@@ -96,9 +111,32 @@ namespace
+             return true;
+         }
+ 
++        bool on_extended(const int length, const int msg, const lt::span<const char> body) override
++        {
++            if (msg != BitTorrent::SocialExt::MESSAGE_ID)
++                return false;
++
++            // Libtorrent invokes this hook for partial packets, too. Claim our ID
++            // even when ignoring a packet so other extensions cannot consume it.
++            if ((length > BitTorrent::SocialExt::MAX_MESSAGE_SIZE) || !m_socialExtAdvertised
++                    || !m_socialExtRemoteID || !socialExtAllowed()
++                    || !lt::bt_peer_connection_handle(m_connection).packet_finished())
++                return true;
++
++            const auto info = BitTorrent::SocialExt::decode(body);
++            if (!info.isEmpty())
++            {
++                const std::scoped_lock lock {m_torrentState->peersMutex};
++                m_handshake->socialExtInfo = info;
++            }
++            return true;
++        }
++
+         void tick() override
+         {
+             check();
++            advertiseSocialExt();
++            sendSocialExt();
+         }
+ 
+         bool on_request(const lt::peer_request &) override
+@@ -113,12 +151,20 @@ namespace
+ 
+         void add_handshake(lt::entry &handshake) override
+         {
++            m_cachedHandshake = handshake;
++            m_hasCachedHandshake = true;
+             if (!m_sessionState || !m_torrentState)
+                 return;
+ 
+             if (m_sessionState->anonymousMode.load(std::memory_order_relaxed))
+                 return;
+ 
++            if (socialExtAllowed())
++            {
++                handshake["m"]["ph_socialext"] = BitTorrent::SocialExt::MESSAGE_ID;
++                m_socialExtAdvertised = true;
++            }
++
+             if (m_sessionState->ignorePrivateTorrents.load(std::memory_order_relaxed)
+                     && m_torrentState->isPrivate.load(std::memory_order_relaxed))
+             {
+@@ -127,6 +173,71 @@ namespace
+         }
+ 
+     private:
++        bool sendExtendedMessage(const int id, const lt::span<const char> payload)
++        {
++            lt::peer_info info;
++            m_connection.get_peer_info(info);
++            if ((static_cast<qint64>(info.used_send_buffer) + payload.size() + 6) > 262144)
++                return false;
++
++            char header[6];
++            qToBigEndian<quint32>(static_cast<quint32>(payload.size() + 2), header);
++            header[4] = 20;
++            header[5] = static_cast<char>(id);
++            m_connection.send_buffer(header, sizeof(header));
++            m_connection.send_buffer(payload.data(), static_cast<int>(payload.size()));
++            return true;
++        }
++
++        void advertiseSocialExt()
++        {
++            if (!socialExtAllowed() || m_socialExtAdvertised || !m_hasCachedHandshake
++                    || !m_supportsExtensions || m_connection.is_disconnecting())
++                return;
++
++            // Preserve all other plugins' negotiation, notably ut_metadata and ut_pex.
++            lt::entry updated = m_cachedHandshake;
++            updated["m"]["ph_socialext"] = BitTorrent::SocialExt::MESSAGE_ID;
++            const auto metadata = m_connection.associated_torrent().torrent_file();
++            if (metadata && metadata->is_valid())
++            {
++#ifdef QBT_USES_LIBTORRENT2
++                updated["metadata_size"] = metadata->info_section().size();
++#else
++                updated["metadata_size"] = metadata->metadata_size();
++#endif
++            }
++            std::string buffer;
++            lt::bencode(std::back_inserter(buffer), updated);
++            if (sendExtendedMessage(0, {buffer.data(), static_cast<std::ptrdiff_t>(buffer.size())}))
++                m_socialExtAdvertised = true;
++        }
++
++        bool socialExtAllowed() const
++        {
++            return m_sessionState && m_torrentState
++                && !m_sessionState->anonymousMode.load(std::memory_order_relaxed)
++                && m_torrentState->hasMetadata.load(std::memory_order_acquire)
++                && !m_torrentState->isPrivate.load(std::memory_order_relaxed);
++        }
++
++        void sendSocialExt()
++        {
++            if (!socialExtAllowed())
++                return;
++            if (!m_socialExtAdvertised || !m_socialExtRemoteID || m_connection.is_disconnecting())
++                return;
++
++            const auto [version, payload] = m_sessionState->socialExtSnapshot();
++            if (m_socialExtSent && (version == m_socialExtVersion))
++                return;
++
++            if (!sendExtendedMessage(m_socialExtRemoteID, {payload.constData(), payload.size()}))
++                return;
++            m_socialExtVersion = version;
++            m_socialExtSent = true;
++        }
++
+         bool isShadowBanned() const
+         {
+             if (!m_sessionState || !m_sessionState->shadowBanEnabled.load(std::memory_order_relaxed))
+@@ -211,6 +322,12 @@ namespace
+         bool m_receivedExtendedHandshake = false;
+         bool m_supportsExtensions = false;
+         bool m_rejected = false;
++        int m_socialExtRemoteID = 0;
++        quint64 m_socialExtVersion = 0;
++        bool m_socialExtAdvertised = false;
++        bool m_socialExtSent = false;
++        lt::entry m_cachedHandshake;
++        bool m_hasCachedHandshake = false;
+         std::shared_ptr<BitTorrent::ShieldSessionState> m_sessionState;
+         std::shared_ptr<BitTorrent::ShieldTorrentState> m_torrentState;
+     };
+@@ -273,7 +390,7 @@ void NativeTorrentExtension::on_state(const lt::torrent_status::state_t state)
+ 
+ void NativeTorrentExtension::updateTorrentPrivacy(const std::shared_ptr<const lt::torrent_info> &torrentInfo)
+ {
+-    if (!torrentInfo)
++    if (!torrentInfo || !torrentInfo->is_valid())
+         return;
+ 
+     m_torrentState->isPrivate.store(torrentInfo->priv(), std::memory_order_relaxed);
+diff --git a/src/base/bittorrent/peerinfo.cpp b/src/base/bittorrent/peerinfo.cpp
+index 57c843a..70dff44 100644
+--- a/src/base/bittorrent/peerinfo.cpp
++++ b/src/base/bittorrent/peerinfo.cpp
+@@ -42,9 +42,11 @@
+ 
+ using namespace BitTorrent;
+ 
+-PeerInfo::PeerInfo(const lt::peer_info &nativeInfo, const QBitArray &allPieces, QByteArray rawClientName)
++PeerInfo::PeerInfo(const lt::peer_info &nativeInfo, const QBitArray &allPieces, QByteArray rawClientName
++        , QJsonObject socialExtInfo)
+     : m_nativeInfo(nativeInfo)
+     , m_rawClientName {std::move(rawClientName)}
++    , m_socialExtInfo {std::move(socialExtInfo)}
+     , m_relevance(calcRelevance(allPieces))
+ {
+     determineFlags();
+@@ -230,6 +232,11 @@ QByteArray PeerInfo::rawClientName() const
+     return m_rawClientName;
+ }
+ 
++QJsonObject PeerInfo::socialExtInfo() const
++{
++    return m_socialExtInfo;
++}
++
+ QJsonObject PeerInfo::nativeInfoJSON() const
+ {
+     const auto &p = m_nativeInfo;
+diff --git a/src/base/bittorrent/peerinfo.h b/src/base/bittorrent/peerinfo.h
+index 53cc065..95c59be 100644
+--- a/src/base/bittorrent/peerinfo.h
++++ b/src/base/bittorrent/peerinfo.h
+@@ -46,7 +46,8 @@ namespace BitTorrent
+ 
+     public:
+         PeerInfo() = default;
+-        PeerInfo(const lt::peer_info &nativeInfo, const QBitArray &allPieces, QByteArray rawClientName = {});
++        PeerInfo(const lt::peer_info &nativeInfo, const QBitArray &allPieces, QByteArray rawClientName = {}
++                , QJsonObject socialExtInfo = {});
+ 
+         bool fromDHT() const;
+         bool fromPeX() const;
+@@ -83,6 +84,7 @@ namespace BitTorrent
+         QString peerIdClient() const;
+         QByteArray rawPeerId() const;
+         QByteArray rawClientName() const;
++        QJsonObject socialExtInfo() const;
+         QJsonObject nativeInfoJSON() const;
+         qreal progress() const;
+         int payloadUpSpeed() const;
+@@ -103,6 +105,7 @@ namespace BitTorrent
+ 
+         lt::peer_info m_nativeInfo = {};
+         QByteArray m_rawClientName;
++        QJsonObject m_socialExtInfo;
+         qreal m_relevance = 0;
+         QString m_flags;
+         QString m_flagsDescription;
+diff --git a/src/base/bittorrent/session.h b/src/base/bittorrent/session.h
+index 42f61d6..df5d4f5 100644
+--- a/src/base/bittorrent/session.h
++++ b/src/base/bittorrent/session.h
+@@ -504,6 +504,9 @@ namespace BitTorrent
+ 
+         virtual qint64 freeDiskSpace() const = 0;
+ 
++        virtual bool registerSocialExtProviders(const QMap<QString, QJsonObject> &providers) = 0;
++        virtual void unregisterSocialExtProviders(const QStringList &types) = 0;
++
+         virtual bool isAntiLeechIgnorePrivateTorrents() const = 0;
+         virtual void setAntiLeechIgnorePrivateTorrents(bool enabled) = 0;
+         virtual QJsonArray antiLeechPeerIdRules() const = 0;
+diff --git a/src/base/bittorrent/sessionimpl.cpp b/src/base/bittorrent/sessionimpl.cpp
+index 4b2f9ee..366020f 100644
+--- a/src/base/bittorrent/sessionimpl.cpp
++++ b/src/base/bittorrent/sessionimpl.cpp
+@@ -5455,6 +5455,16 @@ qint64 SessionImpl::freeDiskSpace() const
+     return m_freeDiskSpace;
+ }
+ 
++bool SessionImpl::registerSocialExtProviders(const QMap<QString, QJsonObject> &providers)
++{
++    return m_shieldSessionState->registerSocialExtProviders(providers);
++}
++
++void SessionImpl::unregisterSocialExtProviders(const QStringList &types)
++{
++    m_shieldSessionState->unregisterSocialExtProviders(types);
++}
++
+ bool SessionImpl::isAntiLeechShadowBanEnabled() const
+ {
+     return m_antiLeechShadowBanEnabled;
+diff --git a/src/base/bittorrent/sessionimpl.h b/src/base/bittorrent/sessionimpl.h
+index 6baf3fb..65d1c8d 100644
+--- a/src/base/bittorrent/sessionimpl.h
++++ b/src/base/bittorrent/sessionimpl.h
+@@ -482,6 +482,9 @@ namespace BitTorrent
+ 
+         qint64 freeDiskSpace() const override;
+ 
++        bool registerSocialExtProviders(const QMap<QString, QJsonObject> &providers) override;
++        void unregisterSocialExtProviders(const QStringList &types) override;
++
+         bool isAntiLeechIgnorePrivateTorrents() const override;
+         void setAntiLeechIgnorePrivateTorrents(bool enabled) override;
+         QJsonArray antiLeechPeerIdRules() const override;
+diff --git a/src/base/bittorrent/shieldstate.h b/src/base/bittorrent/shieldstate.h
+index 8f0e825..91f555a 100644
+--- a/src/base/bittorrent/shieldstate.h
++++ b/src/base/bittorrent/shieldstate.h
+@@ -43,6 +43,8 @@
+ #include <QtTypes>
+ #include <QList>
+ #include <QByteArray>
++#include <QJsonObject>
++#include <QMap>
+ #include <QRegularExpression>
+ #include <QString>
+ #include <QStringView>
+@@ -150,6 +152,7 @@ namespace BitTorrent
+         struct PeerHandshake
+         {
+             QByteArray clientName;
++            QJsonObject socialExtInfo;
+         };
+ 
+         std::atomic<bool> isPrivate {false};
+@@ -164,6 +167,13 @@ namespace BitTorrent
+             const auto it = activePeers.find(endpoint);
+             return (it != activePeers.end()) ? it->second->clientName : QByteArray {};
+         }
++
++        QJsonObject socialExtInfo(const std::string &endpoint) const
++        {
++            const std::scoped_lock lock {peersMutex};
++            const auto it = activePeers.find(endpoint);
++            return (it != activePeers.end()) ? it->second->socialExtInfo : QJsonObject {};
++        }
+     };
+ 
+     struct ShieldSessionState
+@@ -174,6 +184,10 @@ namespace BitTorrent
+         std::atomic<bool> shadowBanEnabled {false};
+         std::atomic<quint64> rejectedPeerCount {0};
+ 
++        bool registerSocialExtProviders(const QMap<QString, QJsonObject> &providers);
++        void unregisterSocialExtProviders(const QStringList &types);
++        std::pair<quint64, QByteArray> socialExtSnapshot() const;
++
+         bool isShadowBanned(const std::string &ip) const
+         {
+             const std::scoped_lock lock {m_snapshotMutex};
+@@ -199,6 +213,10 @@ namespace BitTorrent
+         }
+ 
+     private:
++        mutable std::mutex m_socialExtMutex;
++        QMap<QString, QJsonObject> m_socialExtProviders;
++        quint64 m_socialExtVersion = 0;
++        QByteArray m_socialExtPayload = "d2:_vi1e1:plee";
+         mutable std::mutex m_snapshotMutex;
+         std::shared_ptr<const ShieldFilterSnapshot> m_snapshot;
+         std::set<std::string> m_shadowBannedIPs;
+diff --git a/src/base/bittorrent/socialext.cpp b/src/base/bittorrent/socialext.cpp
+new file mode 100644
+index 0000000..a686724
+--- /dev/null
++++ b/src/base/bittorrent/socialext.cpp
+@@ -0,0 +1,227 @@
++/*
++ * Copyright (C) 2026 qBittorrent-ShieldEdition Contributors
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "socialext.h"
++
++#include <iterator>
++#include <limits>
++
++#include <libtorrent/bdecode.hpp>
++#include <libtorrent/bencode.hpp>
++#include <libtorrent/entry.hpp>
++
++#include <QJsonArray>
++
++#include "base/global.h"
++#include "shieldstate.h"
++
++namespace
++{
++    QJsonValue toJson(const lt::bdecode_node &node)
++    {
++        switch (node.type())
++        {
++        case lt::bdecode_node::dict_t:
++        {
++            QJsonObject result;
++            for (int i = 0; i < node.dict_size(); ++i)
++            {
++                const auto [key, value] = node.dict_at(i);
++                result.insert(QString::fromUtf8(key.data(), key.size()), toJson(value));
++            }
++            return result;
++        }
++        case lt::bdecode_node::list_t:
++        {
++            QJsonArray result;
++            for (int i = 0; i < node.list_size(); ++i)
++                result.append(toJson(node.list_at(i)));
++            return result;
++        }
++        case lt::bdecode_node::int_t:
++        {
++            // LT1's int_value() cannot represent INT64_MIN correctly.
++            const auto encoded = node.data_section();
++            bool ok = false;
++            const qint64 number = QByteArray(encoded.data() + 1, encoded.size() - 2).toLongLong(&ok);
++            return ok ? QJsonValue(number) : QJsonValue(QJsonValue::Undefined);
++        }
++        case lt::bdecode_node::string_t:
++        {
++            const auto value = node.string_value();
++            return QString::fromUtf8(value.data(), value.size());
++        }
++        default:
++            return QJsonValue::Undefined;
++        }
++    }
++
++    bool toEntry(const QJsonValue &value, lt::entry &result, const int depth)
++    {
++        if (depth > BitTorrent::SocialExt::MAX_DEPTH)
++            return false;
++
++        if (value.isObject())
++        {
++            result = lt::entry(lt::entry::dictionary_t);
++            const auto object = value.toObject();
++            for (auto it = object.begin(); it != object.end(); ++it)
++            {
++                if (!toEntry(it.value(), result[it.key().toStdString()], depth + 1))
++                    return false;
++            }
++        }
++        else if (value.isArray())
++        {
++            result = lt::entry(lt::entry::list_t);
++            for (const auto &item : value.toArray())
++            {
++                lt::entry entry;
++                if (!toEntry(item, entry, depth + 1))
++                    return false;
++                result.list().push_back(std::move(entry));
++            }
++        }
++        else if (value.isString())
++            result = value.toString().toStdString();
++        else if (value.isBool())
++            result = static_cast<lt::entry::integer_type>(value.toBool());
++        else if (value.isDouble())
++        {
++            // Qt preserves JSON int64 values. Require a lossless integer conversion.
++            const qint64 integer = value.toInteger();
++            if (QJsonValue(integer) != value)
++                return false;
++            if (integer == std::numeric_limits<qint64>::min())
++            {
++                // LT1's integer formatter overflows when negating INT64_MIN.
++                const QByteArray encoded = QByteArray("i") + QByteArray::number(integer) + 'e';
++                result = lt::entry::preformatted_type(encoded.cbegin(), encoded.cend());
++            }
++            else
++                result = static_cast<lt::entry::integer_type>(integer);
++        }
++        else
++            return false;
++
++        return true;
++    }
++
++    QByteArray encode(const QMap<QString, QJsonObject> &providers)
++    {
++        lt::entry message(lt::entry::dictionary_t);
++        message["_v"] = 1;
++        message["p"] = lt::entry(lt::entry::list_t);
++        for (auto it = providers.begin(); it != providers.end(); ++it)
++        {
++            if (it.key().isEmpty())
++                return {};
++            lt::entry provider(lt::entry::dictionary_t);
++            provider["t"] = it.key().toStdString();
++            if (!toEntry(it.value(), provider["i"], 4))
++                return {};
++            message["p"].list().push_back(std::move(provider));
++        }
++        std::string buffer;
++        lt::bencode(std::back_inserter(buffer), message);
++        if (buffer.size() > BitTorrent::SocialExt::MAX_MESSAGE_SIZE)
++            return {};
++        if (BitTorrent::SocialExt::decode({buffer.data(), static_cast<std::ptrdiff_t>(buffer.size())}).isEmpty())
++            return {};
++        return QByteArray(buffer.data(), buffer.size());
++    }
++}
++
++QJsonObject BitTorrent::SocialExt::decode(const lt::span<const char> payload)
++{
++    if (payload.empty() || (payload.size() > MAX_MESSAGE_SIZE))
++        return {};
++
++    lt::error_code error;
++    const auto message = lt::bdecode(payload, error, nullptr, MAX_DEPTH);
++    if (error || (message.type() != lt::bdecode_node::dict_t)
++            || (message.data_section().size() != payload.size()))
++        return {};
++    const auto version = message.dict_find_int("_v");
++    const auto providers = message.dict_find_list("p");
++    if (!version || (version.int_value() != 1) || !providers)
++        return {};
++    QJsonArray result;
++    for (int i = 0; i < providers.list_size(); ++i)
++    {
++        const auto provider = providers.list_at(i);
++        if (provider.type() != lt::bdecode_node::dict_t)
++            return {};
++        const auto type = provider.dict_find_string("t");
++        const auto identity = provider.dict_find_dict("i");
++        if (!type || type.string_value().empty() || !identity)
++            return {};
++        // Serialize the validated nodes, not unvalidated duplicate protocol keys.
++        result.append(QJsonObject {{u"t"_s, toJson(type)}, {u"i"_s, toJson(identity)}});
++    }
++    return {{u"_v"_s, 1}, {u"p"_s, result}};
++}
++
++bool BitTorrent::ShieldSessionState::registerSocialExtProviders(const QMap<QString, QJsonObject> &providers)
++{
++    for (;;)
++    {
++        QMap<QString, QJsonObject> updated;
++        quint64 version;
++        {
++            const std::scoped_lock lock {m_socialExtMutex};
++            updated = m_socialExtProviders;
++            version = m_socialExtVersion;
++        }
++        for (auto it = providers.begin(); it != providers.end(); ++it)
++            updated.insert(it.key(), it.value());
++        const auto payload = encode(updated);
++        const std::scoped_lock lock {m_socialExtMutex};
++        if (version != m_socialExtVersion)
++            continue;
++        if (payload.isEmpty())
++            return false;
++        if (payload != m_socialExtPayload)
++        {
++            m_socialExtProviders = std::move(updated);
++            m_socialExtPayload = payload;
++            ++m_socialExtVersion;
++        }
++        return true;
++    }
++}
++
++void BitTorrent::ShieldSessionState::unregisterSocialExtProviders(const QStringList &types)
++{
++    for (;;)
++    {
++        QMap<QString, QJsonObject> updated;
++        quint64 version;
++        {
++            const std::scoped_lock lock {m_socialExtMutex};
++            updated = m_socialExtProviders;
++            version = m_socialExtVersion;
++        }
++        for (const auto &type : types)
++            updated.remove(type);
++        const auto payload = encode(updated);
++        const std::scoped_lock lock {m_socialExtMutex};
++        if (version != m_socialExtVersion)
++            continue;
++        if (payload != m_socialExtPayload)
++        {
++            m_socialExtPayload = payload;
++            m_socialExtProviders = std::move(updated);
++            ++m_socialExtVersion;
++        }
++        return;
++    }
++}
++
++std::pair<quint64, QByteArray> BitTorrent::ShieldSessionState::socialExtSnapshot() const
++{
++    const std::scoped_lock lock {m_socialExtMutex};
++    return {m_socialExtVersion, m_socialExtPayload};
++}
+diff --git a/src/base/bittorrent/socialext.h b/src/base/bittorrent/socialext.h
+new file mode 100644
+index 0000000..afd2a5b
+--- /dev/null
++++ b/src/base/bittorrent/socialext.h
+@@ -0,0 +1,20 @@
++/*
++ * Copyright (C) 2026 qBittorrent-ShieldEdition Contributors
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <libtorrent/span.hpp>
++
++#include <QJsonObject>
++
++namespace BitTorrent::SocialExt
++{
++    constexpr int MESSAGE_ID = 42;
++    constexpr int MAX_MESSAGE_SIZE = 65536;
++    constexpr int MAX_DEPTH = 8;
++
++    // An empty object denotes an invalid message, never a valid empty provider list.
++    QJsonObject decode(lt::span<const char> payload);
++}
+diff --git a/src/base/bittorrent/torrentimpl.cpp b/src/base/bittorrent/torrentimpl.cpp
+index 5cfb843..1eb9f3d 100644
+--- a/src/base/bittorrent/torrentimpl.cpp
++++ b/src/base/bittorrent/torrentimpl.cpp
+@@ -1997,7 +1997,16 @@ void TorrentImpl::reload()
+         const auto queuePos = m_nativeHandle.queue_position();
+ 
+         m_nativeHandle = m_session->reloadTorrent(m_nativeHandle, std::move(p));
+-        m_nativeStatus = static_cast<ExtensionData *>(m_nativeHandle.userdata())->status;
++        const auto *extensionData = static_cast<ExtensionData *>(m_nativeHandle.userdata());
++        m_nativeStatus = extensionData->status;
++        if (extensionData->shieldState)
++        {
++            extensionData->shieldState->isPrivate.store(isPrivate(), std::memory_order_relaxed);
++            extensionData->shieldState->hasMetadata.store(true, std::memory_order_release);
++            if (m_shieldState)
++                extensionData->shieldState->rejectedPeerCount.store(m_shieldState->rejectedPeerCount.load(std::memory_order_relaxed), std::memory_order_relaxed);
++            m_shieldState = extensionData->shieldState;
++        }
+ 
+         if (queuePos >= lt::queue_position_t {})
+             m_nativeHandle.queue_position_set(queuePos);
+@@ -2939,7 +2948,8 @@ QFuture<QList<PeerInfo>> TorrentImpl::fetchPeerInfo() const
+                 const auto &endpoint = peer.ip;
+ #endif
+                 const auto key = endpoint.address().to_string() + ":" + std::to_string(endpoint.port());
+-                peers.append(PeerInfo(peer, allPieces, shieldState ? shieldState->rawClientName(key) : QByteArray {}));
++                peers.append(PeerInfo(peer, allPieces, shieldState ? shieldState->rawClientName(key) : QByteArray {}
++                    , shieldState ? shieldState->socialExtInfo(key) : QJsonObject {}));
+             }
+             return peers;
+         }
+diff --git a/src/base/http/request.h b/src/base/http/request.h
+index 1abe8dc..34d7feb 100644
+--- a/src/base/http/request.h
++++ b/src/base/http/request.h
+@@ -54,5 +54,6 @@ namespace Http
+         QHash<QString, QByteArray> query;
+         QHash<QString, QString> posts;
+         QList<UploadedFile> files;
++        QByteArray body;
+     };
+ }
+diff --git a/src/base/http/requestparser.cpp b/src/base/http/requestparser.cpp
+index a64d540..99ad409 100644
+--- a/src/base/http/requestparser.cpp
++++ b/src/base/http/requestparser.cpp
+@@ -270,6 +270,12 @@ bool RequestParser::parsePostMessage(const QByteArrayView data)
+     const QString contentType = m_request.headers[HEADER_CONTENT_TYPE];
+     const QString contentTypeLower = contentType.toLower();
+ 
++    if (contentTypeLower.section(u';', 0, 0).trimmed() == CONTENT_TYPE_JSON)
++    {
++        m_request.body = data.toByteArray();
++        return true;
++    }
++
+     // application/x-www-form-urlencoded
+     if (contentTypeLower.startsWith(CONTENT_TYPE_FORM_ENCODED))
+     {
+diff --git a/src/webui/CMakeLists.txt b/src/webui/CMakeLists.txt
+index 7343c8d..228f576 100644
+--- a/src/webui/CMakeLists.txt
++++ b/src/webui/CMakeLists.txt
+@@ -10,6 +10,7 @@ add_library(qbt_webui STATIC
+     api/logcontroller.h
+     api/rsscontroller.h
+     api/searchcontroller.h
++    api/socialextcontroller.h
+     api/synccontroller.h
+     api/torrentcreatorcontroller.h
+     api/torrentscontroller.h
+@@ -30,6 +31,7 @@ add_library(qbt_webui STATIC
+     api/logcontroller.cpp
+     api/rsscontroller.cpp
+     api/searchcontroller.cpp
++    api/socialextcontroller.cpp
+     api/synccontroller.cpp
+     api/torrentcreatorcontroller.cpp
+     api/torrentscontroller.cpp
+diff --git a/src/webui/api/socialextcontroller.cpp b/src/webui/api/socialextcontroller.cpp
+new file mode 100644
+index 0000000..84cd0e5
+--- /dev/null
++++ b/src/webui/api/socialextcontroller.cpp
+@@ -0,0 +1,66 @@
++/*
++ * Copyright (C) 2026 qBittorrent-ShieldEdition Contributors
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "socialextcontroller.h"
++
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QMap>
++
++#include "base/bittorrent/session.h"
++#include "webui/webapplication.h"
++#include "apierror.h"
++
++SocialExtController::SocialExtController(WebApplication *webApplication, IApplication *app, QObject *parent)
++    : APIController(app, parent)
++    , m_webApplication {webApplication}
++{
++}
++
++QJsonArray SocialExtController::providers() const
++{
++    const auto &body = m_webApplication->request().body;
++    if (body.size() > 262144)
++        throw APIError(APIErrorType::BadParams, tr("JSON body exceeds 256 KiB."));
++    QJsonParseError error;
++    const auto document = QJsonDocument::fromJson(body, &error);
++    if ((error.error != QJsonParseError::NoError) || !document.isObject()
++            || !document.object().value(u"providers"_s).isArray())
++        throw APIError(APIErrorType::BadParams, tr("Expected a JSON object with a providers array."));
++    const auto result = document.object().value(u"providers"_s).toArray();
++    if (result.size() > 256)
++        throw APIError(APIErrorType::BadParams, tr("At most 256 providers are allowed."));
++    return result;
++}
++
++void SocialExtController::registerProvidersAction()
++{
++    QMap<QString, QJsonObject> registered;
++    for (const auto &value : providers())
++    {
++        const auto provider = value.toObject();
++        const auto type = provider.value(u"type"_s);
++        const auto identity = provider.value(u"identity"_s);
++        if (!value.isObject() || !type.isString() || type.toString().isEmpty() || !identity.isObject())
++            throw APIError(APIErrorType::BadParams, tr("Each provider requires a non-empty type and an identity object."));
++        registered.insert(type.toString(), identity.toObject());
++    }
++    if (!BitTorrent::Session::instance()->registerSocialExtProviders(registered))
++        throw APIError(APIErrorType::BadParams, tr("Providers exceed protocol limits or contain unsupported identity values."));
++    setResult(u"Ok."_s);
++}
++
++void SocialExtController::unregisterProvidersAction()
++{
++    QStringList types;
++    for (const auto &value : providers())
++    {
++        if (!value.isString() || value.toString().isEmpty())
++            throw APIError(APIErrorType::BadParams, tr("Provider types must be non-empty strings."));
++        types.append(value.toString());
++    }
++    BitTorrent::Session::instance()->unregisterSocialExtProviders(types);
++    setResult(u"Ok."_s);
++}
+diff --git a/src/webui/api/socialextcontroller.h b/src/webui/api/socialextcontroller.h
+new file mode 100644
+index 0000000..c893abd
+--- /dev/null
++++ b/src/webui/api/socialextcontroller.h
+@@ -0,0 +1,30 @@
++/*
++ * Copyright (C) 2026 qBittorrent-ShieldEdition Contributors
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <QJsonArray>
++
++#include "apicontroller.h"
++
++class WebApplication;
++
++class SocialExtController final : public APIController
++{
++    Q_OBJECT
++    Q_DISABLE_COPY_MOVE(SocialExtController)
++
++public:
++    SocialExtController(WebApplication *webApplication, IApplication *app, QObject *parent = nullptr);
++
++private slots:
++    void registerProvidersAction();
++    void unregisterProvidersAction();
++
++private:
++    QJsonArray providers() const;
++
++    WebApplication *m_webApplication;
++};
+diff --git a/src/webui/api/synccontroller.cpp b/src/webui/api/synccontroller.cpp
+index 30de6a3..2f7e8f3 100644
+--- a/src/webui/api/synccontroller.cpp
++++ b/src/webui/api/synccontroller.cpp
+@@ -857,6 +857,8 @@ void SyncController::torrentPeersAction()
+         peer[u"ext_raw_peer_id_client"_s] = QString::fromLatin1(pi.rawPeerId().toBase64());
+         peer[u"ext_raw_peer_name_client"_s] = QString::fromLatin1(pi.rawClientName().toBase64());
+         peer[u"ext_peer_info"_s] = pi.nativeInfoJSON();
++        if (const auto info = pi.socialExtInfo(); !info.isEmpty())
++            peer[u"ext_se_socialext_info"_s] = info;
+ 
+         if (torrent->hasMetadata())
+         {
+diff --git a/src/webui/webapplication.cpp b/src/webui/webapplication.cpp
+index 98920e5..9eaabcf 100644
+--- a/src/webui/webapplication.cpp
++++ b/src/webui/webapplication.cpp
+@@ -65,6 +65,7 @@
+ #include "api/logcontroller.h"
+ #include "api/rsscontroller.h"
+ #include "api/searchcontroller.h"
++#include "api/socialextcontroller.h"
+ #include "api/synccontroller.h"
+ #include "api/torrentcreatorcontroller.h"
+ #include "api/torrentscontroller.h"
+@@ -85,6 +86,7 @@ const QString BASIC_AUTH = u"Basic"_s;
+ const QString BEARER_AUTH = u"Bearer"_s;
+ 
+ const QString API_PATH = u"/api/v2/"_s;
++const QString EXT_API_PATH = u"/api/v2_ext/"_s;
+ 
+ namespace
+ {
+@@ -328,6 +330,10 @@ void WebApplication::processAPIRequest(const QString &endpoint, const Http::Head
+     if (!session() && !isPublicAPI(scope, action))
+         throw ForbiddenHTTPError();
+ 
++    // Keep extension scopes out of the upstream API namespace and vice versa.
++    if ((scope == u"socialext") != m_request.path.startsWith(EXT_API_PATH))
++        throw NotFoundHTTPError();
++
+     // Find matching API
+     APIController *controller = nullptr;
+     if (m_currentSession)
+@@ -718,9 +724,10 @@ void WebApplication::processRequest(const Http::Request &request, const Http::En
+                 setSessionCookie(commonHeaders);
+         }
+ 
+-        if (request.path.startsWith(API_PATH))
++        if (request.path.startsWith(API_PATH) || request.path.startsWith(EXT_API_PATH))
+         {
+-            const QString endpoint = request.path.sliced(API_PATH.size());
++            const auto &prefix = request.path.startsWith(EXT_API_PATH) ? EXT_API_PATH : API_PATH;
++            const QString endpoint = request.path.sliced(prefix.size());
+ 
+             if (isUsingApiKey && (endpoint.startsWith(u"auth/")))
+                 throw ForbiddenHTTPError();
+@@ -910,6 +917,10 @@ void WebApplication::sessionStartImpl(const QString &sessionId, const WebSession
+         m_cookieBasedSessionStateChange = SessionStateChange::Start;
+ 
+     m_currentSession->registerAPIController(u"app"_s, [app = app(), parent = m_currentSession] { return new AppController(app, parent); });
++    m_currentSession->registerAPIController(u"socialext"_s, [this, app = app(), parent = m_currentSession]
++    {
++        return new SocialExtController(this, app, parent);
++    });
+     m_currentSession->registerAPIController(u"log"_s, [app = app(), parent = m_currentSession] { return new LogController(app, parent); });
+     m_currentSession->registerAPIController(u"rss"_s, [app = app(), parent = m_currentSession] { return new RSSController(app, parent); });
+     m_currentSession->registerAPIController(u"torrents"_s, [app = app(), parent = m_currentSession] { return new TorrentsController(app, parent); });
+diff --git a/src/webui/webapplication.h b/src/webui/webapplication.h
+index 1525325..8c99a1f 100644
+--- a/src/webui/webapplication.h
++++ b/src/webui/webapplication.h
+@@ -153,6 +153,8 @@ private:
+     const QHash<std::pair<QString, QString>, QString> m_allowedMethod =
+     {
+         // <<controller name, action name>, HTTP method>
++        {{u"socialext"_s, u"registerProviders"_s}, Http::HEADER_REQUEST_METHOD_POST},
++        {{u"socialext"_s, u"unregisterProviders"_s}, Http::HEADER_REQUEST_METHOD_POST},
+         {{u"app"_s, u"deleteAPIKey"_s}, Http::HEADER_REQUEST_METHOD_POST},
+         {{u"app"_s, u"rotateAPIKey"_s}, Http::HEADER_REQUEST_METHOD_POST},
+         {{u"app"_s, u"sendTestEmail"_s}, Http::HEADER_REQUEST_METHOD_POST},

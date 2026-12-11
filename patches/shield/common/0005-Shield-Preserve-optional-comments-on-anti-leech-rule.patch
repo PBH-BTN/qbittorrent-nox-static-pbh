@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Thu, 10 Dec 2026 05:50:16 +0800
+Subject: [PATCH] Shield: Preserve optional comments on anti-leech rules
+
+---
+ src/base/bittorrent/antileechmanager.cpp | 4 +++-
+ src/base/bittorrent/shieldstate.h        | 1 +
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/base/bittorrent/antileechmanager.cpp b/src/base/bittorrent/antileechmanager.cpp
+index 3c04562..0835949 100644
+--- a/src/base/bittorrent/antileechmanager.cpp
++++ b/src/base/bittorrent/antileechmanager.cpp
+@@ -499,7 +499,8 @@ QJsonArray AntiLeechManager::rulesToJsonArray(const QList<AntiLeechRule> &rules)
+         array.append(QJsonObject {
+             {u"matchType"_s, matchTypeToString(rule.matchType)},
+             {u"pattern"_s, rule.pattern},
+-            {u"enabled"_s, rule.enabled}
++            {u"enabled"_s, rule.enabled},
++            {u"comment"_s, rule.comment}
+         });
+     }
+     return array;
+@@ -524,6 +525,7 @@ QList<AntiLeechRule> AntiLeechManager::rulesFromJsonArray(const QJsonArray &arra
+         rule.matchType = *matchType;
+         rule.pattern = obj.value(u"pattern"_s).toString();
+         rule.enabled = obj.value(u"enabled"_s).toBool(true);
++        rule.comment = obj.value(u"comment"_s).toString();
+         if (!rule.pattern.isEmpty())
+             rules.append(std::move(rule));
+     }
+diff --git a/src/base/bittorrent/shieldstate.h b/src/base/bittorrent/shieldstate.h
+index e4ce38b..11aca2b 100644
+--- a/src/base/bittorrent/shieldstate.h
++++ b/src/base/bittorrent/shieldstate.h
+@@ -63,6 +63,7 @@ namespace BitTorrent
+         AntiLeechMatchType matchType = AntiLeechMatchType::Contains;
+         QString pattern;
+         bool enabled = true;
++        QString comment;
+ 
+         friend bool operator==(const AntiLeechRule &, const AntiLeechRule &) = default;
+     };

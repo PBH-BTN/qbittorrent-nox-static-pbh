@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Thu, 10 Dec 2026 05:21:56 +0800
+Subject: [PATCH] Shield: Backport PR #24069 banPeers IP range/CIDR support
+
+---
+ src/base/bittorrent/sessionimpl.cpp  | 17 ++++++++++++-----
+ src/webui/api/transfercontroller.cpp |  2 ++
+ 2 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/src/base/bittorrent/sessionimpl.cpp b/src/base/bittorrent/sessionimpl.cpp
+index 3d48445..f96f9f5 100644
+--- a/src/base/bittorrent/sessionimpl.cpp
++++ b/src/base/bittorrent/sessionimpl.cpp
+@@ -2626,20 +2626,27 @@ void SessionImpl::banIP(const QString &ip)
+         return;
+ 
+     lt::error_code ec;
+-    const lt::address addr = lt::make_address(ip.toLatin1().constData(), ec);
++    const std::optional<Utils::Net::IPRange> ipRange = Utils::Net::parseIPRange(ip);
++    if (!ipRange)
++        return;
++    const lt::address firstAddr = lt::make_address(ipRange.value().first.toString().toLatin1().constData(), ec);
++    Q_ASSERT(!ec);
++    if (ec) [[unlikely]]
++        return;
++    const lt::address lastAddr = lt::make_address(ipRange.value().second.toString().toLatin1().constData(), ec);
+     Q_ASSERT(!ec);
+-    if (ec)
++    if (ec) [[unlikely]]
+         return;
+ 
+-    invokeAsync([session = m_nativeSession, addr]
++    invokeAsync([session = m_nativeSession, firstAddr, lastAddr]
+     {
+         lt::ip_filter filter = session->get_ip_filter();
+-        filter.add_rule(addr, addr, lt::ip_filter::blocked);
++        filter.add_rule(firstAddr, lastAddr, lt::ip_filter::blocked);
+         session->set_ip_filter(std::move(filter));
+     });
+ 
+     QStringList bannedIPs = m_bannedIPs;
+-    bannedIPs.append(ip);
++    bannedIPs << Utils::Net::ipRangeToString(ipRange.value());
+     bannedIPs.sort();
+     m_bannedIPs = bannedIPs;
+ }
+diff --git a/src/webui/api/transfercontroller.cpp b/src/webui/api/transfercontroller.cpp
+index ae001f1..3a1a254 100644
+--- a/src/webui/api/transfercontroller.cpp
++++ b/src/webui/api/transfercontroller.cpp
+@@ -186,6 +186,8 @@ void TransferController::banPeersAction()
+         const BitTorrent::PeerAddress addr = BitTorrent::PeerAddress::parse(peer.trimmed());
+         if (!addr.ip.isNull())
+             BitTorrent::Session::instance()->banIP(addr.ip.toString());
++        else
++            BitTorrent::Session::instance()->banIP(peer.trimmed());
+     }
+ 
+     setResult(QString());

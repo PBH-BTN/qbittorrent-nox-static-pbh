@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Thu, 10 Dec 2026 06:42:21 +0800
+Subject: [PATCH] Shield: Serialize connection type through its byte
+ representation
+
+---
+ src/base/bittorrent/peerinfo.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/base/bittorrent/peerinfo.cpp b/src/base/bittorrent/peerinfo.cpp
+index 9b97fbc..57c843a 100644
+--- a/src/base/bittorrent/peerinfo.cpp
++++ b/src/base/bittorrent/peerinfo.cpp
+@@ -277,7 +277,7 @@ QJsonObject PeerInfo::nativeInfoJSON() const
+         {u"downloading_block_index"_s, p.downloading_block_index},
+         {u"downloading_progress"_s, p.downloading_progress},
+         {u"downloading_total"_s, p.downloading_total},
+-        {u"connection_type"_s, static_cast<int>(p.connection_type)},
++        {u"connection_type"_s, static_cast<int>(static_cast<std::uint8_t>(p.connection_type))},
+         {u"pending_disk_bytes"_s, p.pending_disk_bytes},
+         {u"pending_disk_read_bytes"_s, p.pending_disk_read_bytes},
+         {u"send_quota"_s, p.send_quota},
