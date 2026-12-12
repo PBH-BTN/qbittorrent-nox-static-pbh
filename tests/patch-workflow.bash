@@ -28,6 +28,10 @@ reject() {
 upstream="${fixture}/upstream"
 project="${fixture}/project"
 run mkdir -p "$upstream" "${project}/patches/shield/common"
+# Do not inherit user aliases, signing rules or other Git configuration.
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL="${fixture}/gitconfig"
+: > "$GIT_CONFIG_GLOBAL"
 run cp "${repo}/shield.bash" "${repo}/shield-versions" "$project/"
 run git init -q "$upstream"
 run git -C "$upstream" config user.name Fixture
@@ -54,28 +58,96 @@ shield() {
 	bash "${project}/shield.bash" "$@"
 }
 
+rebuild_from_source() (
+	cd -- "$1" || exit 1
+	shift
+	git rebuild-patches "$@"
+)
+
 run shield check-patches
+run shield checkout
+wt="${project}/.work/qbittorrent-5.3.1"
+visible="${project}/qbittorrent-5.3.1"
+[[ -L $visible && $visible -ef $wt ]] || fail "default checkout link"
+[[ $(cat "${visible}/feature.txt") == second && $(cat "${visible}/extra.txt") == one ]] || fail "checkout did not apply all patches"
+head="$(git -C "$wt" rev-parse HEAD)"
+run shield checkout release-5.3.1
+[[ $(git -C "$wt" rev-parse HEAD) == "$head" ]] || fail "checkout reset existing worktree"
+# A real directory at the convenient path belongs to the developer.
+run mkdir "${project}/qbittorrent-5.3.0"
+printf 'keep\n' > "${project}/qbittorrent-5.3.0/owner.txt"
+reject shield checkout 5.3.0
+[[ ! -L "${project}/qbittorrent-5.3.0" && $(cat "${project}/qbittorrent-5.3.0/owner.txt") == keep ]] || fail "checkout overwrote real directory"
+run mv "${project}/qbittorrent-5.3.0" "${project}/preserved-directory"
 run shield init 5.3.1
 run shield init release-5.3.0
-wt="${project}/.work/qbittorrent-5.3.1"
+run shield checkout 5.3.0
+[[ -L "${project}/qbittorrent-5.3.0" && "${project}/qbittorrent-5.3.0" -ef "${project}/.work/qbittorrent-5.3.0" ]] || fail "explicit checkout link"
+run mkdir -p "${visible}/src/nested" "${project}/qbittorrent-5.3.0/src/nested"
 [[ $(cat "${wt}/feature.txt") == second ]] || fail "patch contents"
+head="$(git -C "$wt" rev-parse HEAD)"
 printf 'dirty\n' >> "${wt}/extra.txt"
+run shield checkout
+[[ $(git -C "$wt" rev-parse HEAD) == "$head" ]] || fail "dirty checkout reset HEAD"
 reject shield apply 5.3.1
 reject shield init 5.3.1
+reject shield rebuild 5.3.1
+reject rebuild_from_source "${visible}/src/nested"
 [[ $(tail -n 1 "${wt}/extra.txt") == dirty ]] || fail "dirty tracked file lost"
 run git -C "$wt" restore extra.txt
 printf 'untracked\n' > "${wt}/untracked.txt"
+run shield checkout
+[[ $(cat "${wt}/untracked.txt") == untracked ]] || fail "checkout removed untracked file"
 reject shield apply 5.3.1
+reject shield rebuild 5.3.1
+reject rebuild_from_source "${visible}/src/nested"
 run git -C "$wt" add untracked.txt
 run git -C "$wt" commit -qm third-feature
 head="$(git -C "$wt" rev-parse HEAD)"
+tree="$(git -C "$wt" rev-parse 'HEAD^{tree}')"
+run shield checkout 5.3.1
+[[ $(git -C "$wt" rev-parse HEAD) == "$head" ]] || fail "checkout reset unexported commit"
 reject shield init 5.3.1
 [[ $(git -C "$wt" rev-parse HEAD) == "$head" ]] || fail "unexported commit lost"
 reject shield rebuild 5.3.1 --target ../../escape
-run shield rebuild 5.3.1
+reject rebuild_from_source "${visible}/src/nested" --target ../../escape
+reject rebuild_from_source "$visible" 5.3.0
+run rebuild_from_source "$visible"
+run rebuild_from_source "${visible}/src/nested"
 [[ $(find "${project}/patches/shield/common" -name '*.patch' | wc -l) -eq 3 ]] || fail "multi-file export"
 run shield apply 5.3.1
 [[ $(cat "${wt}/untracked.txt") == untracked ]] || fail "export/reapply"
+[[ $(git -C "$wt" rev-parse 'HEAD^{tree}') == "$tree" ]] || fail "export/reapply tree mismatch"
+# Queue a conflicting middle patch; --continue must also apply the tail.
+run cp "${project}/patches/shield/common/0002-second-feature.patch" "${fixture}/second.patch"
+run git -C "$upstream" checkout -q --detach release-5.3.1
+printf 'conflicting\n' > "${upstream}/feature.txt"
+run git -C "$upstream" commit -qam second-feature
+run git -C "$upstream" format-patch -1 --stdout --no-signature > "${project}/patches/shield/common/0002-second-feature.patch"
+run git -C "$upstream" checkout -q -
+reject shield apply 5.3.1
+[[ -n $(git -C "$wt" ls-files -u) ]] || fail "middle patch did not conflict"
+[[ $(git -C "$wt" log -1 --format=%s) == first-feature && ! -e "${wt}/untracked.txt" ]] || fail "am did not stop before tail"
+reject rebuild_from_source "${visible}/src/nested"
+printf 'second\n' > "${wt}/feature.txt"
+run git -C "$wt" add feature.txt
+run git -C "$wt" am --continue
+[[ ! -d $(git -C "$wt" rev-parse --git-path rebase-apply) ]] || fail "am did not finish queued patches"
+[[ $(git -C "$wt" log -1 --format=%s) == third-feature ]] || fail "am --continue omitted tail commit"
+[[ $(git -C "$wt" rev-parse 'HEAD^{tree}') == "$tree" ]] || fail "am --continue omitted tail contents"
+run cp "${fixture}/second.patch" "${project}/patches/shield/common/0002-second-feature.patch"
+run shield rebuild 5.3.1
+# A failed am with a clean index must still block export and replacement.
+head="$(git -C "$wt" rev-parse HEAD)"
+reject git -C "$wt" am "${project}/patches/shield/common/0001-first-feature.patch"
+[[ -d $(git -C "$wt" rev-parse --git-path rebase-apply) ]] || fail "missing active am fixture"
+[[ -z $(git -C "$wt" status --porcelain) ]] || fail "am fixture should have a clean worktree"
+reject shield rebuild 5.3.1
+reject rebuild_from_source "${visible}/src/nested"
+reject shield apply 5.3.1
+reject shield init 5.3.1
+[[ $(git -C "$wt" rev-parse HEAD) == "$head" ]] || fail "active am HEAD changed"
+run git -C "$wt" am --abort
 run git -C "$wt" checkout -qb other-work
 reject shield apply 5.3.1
 run git -C "$wt" checkout -q shield-work-5.3.1
@@ -104,9 +176,10 @@ for build in qbt-nox-static.bash qbittorrent-nox-static.sh; do
 	[[ $manager_selection == *'/5.3.0/0002-second-feature.patch'* ]] || fail "version override not selected"
 	run shield check-patches
 	reject shield rebuild 5.3.1
-	run shield rebuild 5.3.0 --target 5.3.0
+	run rebuild_from_source "${project}/qbittorrent-5.3.0/src/nested" --target 5.3.0
 	[[ -f "${patches_root}/5.3.0/.complete-series" ]] || fail "complete-series marker"
 	[[ $(collect_patches 5.3.0 | wc -l) -eq 2 ]] || fail "common duplicated with complete series"
+	run shield rebuild 5.3.0 --target 5.3.0
 	run shield apply 5.3.0
 	run shield check-patches
 
@@ -179,4 +252,4 @@ run mkdir -p "${project}/patches/shield/5.3.1"
 reject shield check-patches
 reject shield build --script fake-build.bash
 reject bash "${fixture}/empty/shield.bash" build --script "${project}/fake-build.bash"
-printf 'PASS: patch workflow, both build helpers, dirty/commit protection and failure propagation\n'
+printf 'PASS: checkout/alias workflow, both build helpers, dirty/commit/am protection and failure propagation\n'

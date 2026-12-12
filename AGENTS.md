@@ -31,7 +31,7 @@
 ### 核心构建脚本
 - **`qbt-nox-static.bash` / `qbittorrent-nox-static.sh`**：保留上游关联数组（`declare -A`）与版本比较逻辑，不擅自简化；两份脚本除 `qbt_legacy_mode` 默认值（`no` vs `yes`）外保持同步。
 - **`qi.bash`**：专注于系统/架构检测与二进制校验的快速安装脚本。
-- **`shield.bash`**：维护现场补丁工作流，不将未验证的修改或上游源码树提交到根仓库。
+- **`shield.bash`**：修改 qBittorrent 源码、整理或同步补丁、处理应用冲突、维护检出与导出脚本时，使用 [shield-patch-workflow](.agents/skills/shield-patch-workflow/SKILL.md)。不将未验证的修改或上游源码树提交到根仓库。
 
 ### 工具链与静态链接
 - **静态链接**：工具链二进制同时传递 `-static` 与 `--static`，避免遗漏 POSIX 线程等基础依赖。

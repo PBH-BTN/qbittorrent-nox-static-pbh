@@ -11,16 +11,36 @@
 
 ## 补丁开发
 
+在 ShieldEdition 根目录运行 `checkout`，然后用 IDE 直接打开 `qbittorrent-5.3.1/`。这里是完整的 qBittorrent 源码，每个补丁都已变成一个 Git 提交。省略版本时使用 `shield-versions` 的第一项。
+
 ```bash
-bash shield.bash init 5.3.1
-# 编辑 .work/qbittorrent-5.3.1，按功能创建 Git commits。
-bash shield.bash rebuild 5.3.1
-bash shield.bash check-patches
+./shield.bash checkout 5.3.1
+cd qbittorrent-5.3.1
+git log --oneline shield-base-5.3.1..HEAD
+
+# 在 IDE 里改源码，按功能提交。新文件用 git add 单独加入。
+git add -p
+git commit -m "Shield: describe the change"
+git rebuild-patches
+
+# 回到 ShieldEdition，检查并提交生成的补丁。
+cd -
+./shield.bash check-patches
+git status --short -- patches/shield
+git add -A -- patches/shield
+git diff --cached --stat
+git commit -m "Update Shield patches"
 ```
 
-`init/apply` 不会静默丢弃未提交修改或未导出的提交。先完成提交并 `rebuild`，再重新应用。
+`git rebuild-patches` 在源码根目录和子目录都可用，等价于在外层运行 `./shield.bash rebuild 5.3.1`。它按顺序把基线之后的线性提交导出为 `.patch`，不会替你提交外层仓库。若修改的是已有补丁，可在源码仓库用 `git commit --amend` 修改最后一条提交，或用 `git commit --fixup <提交>` 和 `git rebase -i --autosquash shield-base-5.3.1` 合并到较早的提交，再导出。
 
-默认导出到 `common`。必要时使用 `rebuild 5.3.0 --target 5.3.0` 导出该版本的完整系列；`.complete-series` 会使它不再叠加 common，避免重复应用。未使用完整系列时，版本目录中同名补丁覆盖 common，最终按文件名排序。
+### 继续开发与同步
+
+- `checkout` 复用 `.work/qbittorrent-<版本>`，根目录入口只是指向它的相对符号链接。已有 `init` 工作区不用迁移。重复 `checkout` 不会重放已应用的提交，也不会清理本地改动。
+- 外层拉取了新补丁后，在根目录用 `./shield.bash apply 5.3.1` 显式重放。`init` / `apply` 会拒绝覆盖未提交的修改或未导出的提交。切换工作区导出前，先确认它包含最新补丁，避免用旧提交覆盖新系列。
+- 遇到冲突时，在提示的源码目录解决冲突、`git add`，再 `git am --continue`，Git 会继续应用余下的补丁。全部完成后再导出。要放弃本次重放，用 `git am --abort`。
+
+默认导出到 `patches/shield/common/`。存在版本覆盖时不允许直接改写 `common`。若仅维护 `5.3.0`，在 `qbittorrent-5.3.0/` 中运行 `git rebuild-patches --target 5.3.0` 导出该版本的完整系列；`.complete-series` 会使它不再叠加 `common`。未使用完整系列时，版本目录中同名补丁覆盖 `common`，最终按文件名排序。
 
 ## 本地静态构建
 

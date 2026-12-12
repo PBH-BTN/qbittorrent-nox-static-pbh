@@ -27,6 +27,7 @@ docs/yarn-error.log*
 
 # ShieldEdition local worktrees, build & package outputs
 .work/
+/qbittorrent-[0-9]*.[0-9]*.[0-9]*
 qbt-build/
 dist/
 env.custom

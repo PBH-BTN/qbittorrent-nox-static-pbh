@@ -9,7 +9,7 @@
 
 ## 关键技术决策
 - **需求与规范目录**：需求目标、协议规范统一归档在 `specs/`（`specs/goal.md`、`specs/private-protocol.md`），避免与上游 `docs/` Astro 站点混淆。
-- **现场补丁工作流**：采用纯 Bash + Git 工作流（`shield.bash`、`patches/shield/common/` 下 11 个按特性拆分的补丁），不使用 Java/Gradle。两个上游驱动脚本除 `qbt_legacy_mode` 默认值（`no` vs `yes`）外保持一致。
+- **现场补丁工作流**：`./shield.bash checkout [版本]` 将完整源码工作区 `.work/qbittorrent-<版本>` 暴露为根目录同名链接，复用已有开发现场。源码中正常提交后用 `git rebuild-patches` 导出，根仓库只提交补丁（`patches/shield/common/` 下 11 个），详见 `SHIELD.md`。别名配置在项目的上游镜像，不改全局 Git 配置。两个上游驱动脚本除 `qbt_legacy_mode` 默认值（`no` vs `yes`）外保持一致。
 - **插件化边界**：Peer 过滤、BEP-10 原始 `v` 捕获、私有种子 `(PTMode)` 后缀、未知 Peer 拒绝与 Shadow Ban 均通过内置 `lt::torrent_plugin` / `lt::peer_plugin`（`NativeTorrentExtension`）实现，不修改 libtorrent 源码，不新建动态插件框架。
 - **私有种子豁免与计数原则**：`shield_ignore_private_torrents`（默认 `true`）统一约束规则、IP 订阅、未知 Peer 拒绝与 Shadow Ban；现有全局/手动封禁保持上游逻辑。统计只记录拒绝总数（及按种子计数），不保存被拒 Peer 历史列表。
 - **后端 API 契约**：`/api/v2/app/preferences` 与 `setPreferences` 读写经校验的 `shield_*` 配置（规则含 `matchType`、`pattern`、`enabled` 及可选 `comment`；非法规则返回 HTTP 400）。`/api/v2/sync/torrentPeers` 额外返回 `ext_raw_peer_id_client`、`ext_raw_peer_name_client`（原始字节 Base64）与 `ext_peer_info`（含数字 `flags` 位集）。
@@ -18,6 +18,7 @@
 
 ## 已验证基线（x86_64，8 补丁静态 + 11 补丁调试构建）
 - **补丁与脚本回归**：全部 11 个补丁在 `5.3.1` 与 `5.3.0` 上均干净应用（`bash shield.bash check-patches`）；`tests/patch-workflow.bash`、`tests/build-static-inputs.bash`、`tests/build-static-modules.bash`、`tests/test-ci-matrix.py`、`shellcheck -x` 与 `shield-build.yml` 的 `actionlint` 均通过（继承的上游旧工作流保留 62 条原有基线诊断）。
+- **源码开发往返**：在隔离的真实 `5.3.1` 源码上，原 11 个补丁重新导出逐字节一致；新增临时提交后导出的 12 个补丁在两个目标版本均可应用，`5.3.1` 重放前后 Git 树相同。回归覆盖链接根目录和子目录导出、重入保留现场、中间补丁冲突后 `git am --continue` 续接剩余提交。
 - **WebUI 反吸血与 `ph_socialext`（11 补丁双 LT 调试构建）**：
   - LT2（`2.0.11`，`.work/build-webui-verify`）与 LT1（`1.2.19`）均完成增量构建链接；8 个受影响后端实现文件通过 LT2 `TORRENT_NO_DEPRECATE` ABI3 语法编译检查（ABI3 尚未静态链接运行 11 补丁）。
   - 双 LT 均通过 `ph_socialext` 全套 HTTP/BEP-10 集成及 Code Review 修复回归（包括 2000 次交替 ID 握手队列限额、256 KiB HTTP/256 provider 上限、`anonymousMode -> eligible` 同连接协商、磁链 `reloadTorrent` 后交换与 `ext_se_socialext_info` 回读）；`tests/runtime-antileech.py` 43/43 断言及 WebUI `en`/`zh_CN` HTTP 渲染（含 `0009`–`0011`）与 Node Mock DOM 单元测试通过。

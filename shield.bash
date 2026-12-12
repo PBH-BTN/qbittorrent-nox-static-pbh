@@ -2,7 +2,8 @@
 
 set -u
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# A Git alias may invoke ../../shield.bash from the visible checkout symlink.
+script_dir="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 work_dir="${script_dir}/.work"
 mirror_dir="${work_dir}/qbittorrent-mirror"
 patches_root="${script_dir}/patches/shield"
@@ -55,7 +56,7 @@ worktree_path_for() {
 ensure_mirror() {
 	mkdir -p "$work_dir" || return 1
 	if [[ ! -d "${mirror_dir}/objects" ]]; then
-		if [[ -e "$mirror_dir" ]]; then
+		if [[ -e $mirror_dir ]]; then
 			msg_err "Refusing to overwrite non-mirror directory: ${mirror_dir}"
 			return 1
 		fi
@@ -89,12 +90,12 @@ collect_patches() {
 	local file base
 	if [[ ! -f "${patches_root}/${ver}/.complete-series" ]]; then
 		for file in "${patches_root}/common"/*.patch; do
-			[[ -f "$file" ]] || continue
+			[[ -f $file ]] || continue
 			override_map["${file##*/}"]="$file"
 		done
 	fi
 	for file in "${patches_root}/${ver}"/*.patch; do
-		[[ -f "$file" ]] || continue
+		[[ -f $file ]] || continue
 		override_map["${file##*/}"]="$file"
 	done
 	if ((${#override_map[@]})); then
@@ -104,22 +105,27 @@ collect_patches() {
 	fi
 }
 
+require_clean_worktree() {
+	local wt="$1" status git_dir
+	git_dir="$(git -C "$wt" rev-parse --absolute-git-dir)" || return 1
+	status="$(git -C "$wt" status --porcelain --untracked-files=all)" || return 1
+	if [[ -n $status || -d "${git_dir}/rebase-apply" || -d "${git_dir}/rebase-merge" ]]; then
+		msg_err "Uncommitted changes or an active am/rebase in ${wt}; commit/resolve them first."
+		return 1
+	fi
+}
+
 guard_worktree() {
-	local wt="$1" base="$2" branch="$3" marker head status
+	local wt="$1" base="$2" branch="$3" marker head
 	if [[ "$(git -C "$wt" symbolic-ref --short HEAD)" != "$branch" ]]; then
 		msg_err "Expected branch ${branch} in ${wt}; refusing to replace another branch."
 		return 1
 	fi
-	status="$(git -C "$wt" status --porcelain --untracked-files=all)" || return 1
-	if [[ -n "$status" ]] ||
-		[[ -d "$(git -C "$wt" rev-parse --git-path rebase-apply)" ]]; then
-		msg_err "Uncommitted changes or an active am session in ${wt}; commit/resolve them first."
-		return 1
-	fi
+	require_clean_worktree "$wt" || return 1
 	head="$(git -C "$wt" rev-parse HEAD)" || return 1
 	marker="$(git -C "$wt" rev-parse --git-path shield-exported-head)" || return 1
-	if [[ $head != "$(git -C "$wt" rev-parse "$base")" ]] &&
-		{ [[ ! -f "$marker" ]] || [[ $head != "$(cat "$marker")" ]]; }; then
+	if [[ $head != "$(git -C "$wt" rev-parse "$base")" ]] \
+		&& { [[ ! -f $marker ]] || [[ $head != "$(cat "$marker")" ]]; }; then
 		msg_err "Unexported commits in ${wt}; run rebuild before init/apply."
 		return 1
 	fi
@@ -129,6 +135,52 @@ mark_exported() {
 	local marker
 	marker="$(git -C "$1" rev-parse --git-path shield-exported-head)" || return 1
 	git -C "$1" rev-parse HEAD > "$marker"
+}
+
+cmd_checkout() {
+	local ver wt entry link_target alias_cmd existing base
+	if (($# > 1)); then
+		msg_err "Usage: ./shield.bash checkout [version]"
+		return 1
+	fi
+	ver="$(normalize_version "${1:-$default_version}")" || return 1
+	wt="$(worktree_path_for "$ver")"
+	entry="${script_dir}/${wt##*/}"
+	link_target="${wt#"${script_dir}/"}"
+	if [[ -e $entry || -L $entry ]] && [[ "$(readlink "$entry")" != "$link_target" ]]; then
+		msg_err "Refusing to replace existing path: ${entry}"
+		return 1
+	fi
+
+	# Opening an existing project must not replay patches over local development.
+	if [[ ! -e "${wt}/.git" ]]; then
+		cmd_init "$ver" || return 1
+	elif [[ ! "$(git -C "$wt" rev-parse --git-common-dir)" -ef $mirror_dir ]]; then
+		msg_err "Not a Shield worktree: ${wt}"
+		return 1
+	else
+		base="$(git -C "$wt" rev-parse --verify "shield-base-${ver}")" || return 1
+		if [[ "$(git -C "$wt" rev-parse HEAD)" == "$base" ]]; then
+			cmd_apply "$ver" || return 1
+		fi
+	fi
+
+	# Git's early alias lookup reads the mirror config, not config.worktree.
+	# Shell aliases run at the worktree root, including from source subdirectories.
+	# shellcheck disable=SC2016
+	alias_cmd='!bash ../../shield.bash rebuild "${PWD##*/qbittorrent-}"'
+	if ! existing="$(git -C "$mirror_dir" config --local --get alias.rebuild-patches)"; then
+		git -C "$mirror_dir" config --local alias.rebuild-patches "$alias_cmd" || return 1
+	elif [[ $existing != "$alias_cmd" ]]; then
+		msg_err "An existing git rebuild-patches alias is configured in ${mirror_dir}."
+		return 1
+	fi
+	if [[ ! -L $entry ]]; then
+		ln -sT "$link_target" "$entry" || return 1
+	fi
+	msg_ok "Open ${entry} in your IDE or run: cd qbittorrent-${ver}"
+	git -C "$wt" status --short --branch || return 1
+	msg_info "Edit, git add, git commit, then run: git rebuild-patches"
 }
 
 cmd_init() {
@@ -144,13 +196,13 @@ cmd_init() {
 		cmd_apply "$ver"
 		return $?
 	else
-		if [[ -e "$wt" ]]; then
+		if [[ -e $wt ]]; then
 			msg_err "Refusing to overwrite existing path: ${wt}"
 			return 1
 		fi
 		git -C "$mirror_dir" worktree prune > /dev/null 2>&1 || true
 		msg_info "Creating qBittorrent worktree at ${wt} (${tag})..."
-		if ! git -C "$mirror_dir" worktree add -f -B "$branch_name" "$wt" "refs/tags/${tag}"; then
+		if ! git -C "$mirror_dir" worktree add -b "$branch_name" "$wt" "refs/tags/${tag}"; then
 			msg_err "Failed to create worktree from mirror."
 			return 1
 		fi
@@ -193,22 +245,18 @@ cmd_apply() {
 	guard_worktree "$wt" "$base_tag" "$branch_name" || return 1
 	git -C "$wt" checkout --no-overwrite-ignore -B "$branch_name" "$base_tag" > /dev/null || return 1
 
-	local patch_file
-	for patch_file in "${patches[@]}"; do
-		msg_info "Applying ${patch_file#"${script_dir}/"} -> ${ver}..."
-		if ! git -C "$wt" -c commit.gpgsign=false am --3way --whitespace=nowarn "$patch_file"; then
-			msg_err "Conflict while applying ${patch_file##*/}."
-			msg_err "Resolve inside ${wt}, run 'git -C ${wt} am --continue', then run './shield.bash rebuild ${ver}'."
-			return 1
-		fi
-	done
+	# A single am session lets --continue finish the entire remaining series.
+	if ! git -C "$wt" -c commit.gpgsign=false am --3way --whitespace=nowarn "${patches[@]}"; then
+		msg_err "Resolve inside ${wt}, run 'git am --continue', then run './shield.bash rebuild ${ver}' from the project root."
+		return 1
+	fi
 
 	mark_exported "$wt" || return 1
 	msg_ok "Applied ${#patches[@]} patch(es) to ${wt}."
 }
 
 cmd_rebuild() {
-	local ver="$default_version"
+	local ver=""
 	local target="common"
 
 	while (($# > 0)); do
@@ -222,11 +270,16 @@ cmd_rebuild() {
 				shift 2
 				;;
 			*)
+				if [[ -n $ver ]]; then
+					msg_err "Only one workspace version can be exported."
+					return 1
+				fi
 				ver="$(normalize_version "$1")" || return 1
 				shift
 				;;
 		esac
 	done
+	ver="${ver:-$default_version}"
 	if [[ $target != common ]]; then
 		target="$(normalize_version "$target")" || return 1
 		if [[ $target != "$ver" ]]; then
@@ -253,10 +306,7 @@ cmd_rebuild() {
 		return 1
 	fi
 
-	if [[ -n "$(git -C "$wt" status --porcelain)" ]]; then
-		msg_err "Uncommitted changes exist in ${wt}. Commit or --fixup/--amend them before rebuilding patches."
-		return 1
-	fi
+	require_clean_worktree "$wt" || return 1
 
 	if ! git -C "$wt" rev-parse --verify "$base_tag" > /dev/null 2>&1; then
 		msg_err "Missing ${base_tag} tag in ${wt}."
@@ -264,8 +314,8 @@ cmd_rebuild() {
 	fi
 
 	local commit_count
-	if ! git -C "$wt" merge-base --is-ancestor "$base_tag" HEAD ||
-		[[ -n "$(git -C "$wt" rev-list --merges "${base_tag}..HEAD")" ]]; then
+	if ! git -C "$wt" merge-base --is-ancestor "$base_tag" HEAD \
+		|| [[ -n "$(git -C "$wt" rev-list --merges "${base_tag}..HEAD")" ]]; then
 		msg_err "Export requires a linear commit stack based on ${base_tag}."
 		return 1
 	fi
@@ -293,6 +343,7 @@ cmd_rebuild() {
 	mark_exported "$wt" || return 1
 
 	msg_ok "Rebuilt ${commit_count} patch file(s) into ${out_dir#"${script_dir}/"}."
+	msg_info "From the ShieldEdition root, run ./shield.bash check-patches and review git status -- patches/shield."
 }
 
 cmd_check_patches() {
@@ -350,7 +401,7 @@ cmd_status() {
 
 	local dir
 	for dir in "${patches_root}/common" "${supported_versions[@]/#/${patches_root}/}"; do
-		if [[ -d "$dir" ]]; then
+		if [[ -d $dir ]]; then
 			msg_info "Patches in ${dir#"${script_dir}/"}:"
 			local p
 			shopt -s nullglob
@@ -416,13 +467,13 @@ cmd_build() {
 		return 1
 	fi
 	for patch_file in "${patches[@]}"; do
-		if [[ ! -s "$patch_file" ]]; then
+		if [[ ! -s $patch_file ]]; then
 			msg_err "Empty Shield patch: ${patch_file}"
 			return 1
 		fi
 	done
 
-	if [[ ! -x "$build_script" ]]; then
+	if [[ ! -x $build_script ]]; then
 		msg_err "Build script not found or not executable: ${build_script}"
 		return 1
 	fi
@@ -444,7 +495,7 @@ cmd_package() {
 	local kind="$1"
 	shift
 	local pkg_script="${script_dir}/packaging/package-${kind}.bash"
-	if [[ ! -f "$pkg_script" ]]; then
+	if [[ ! -f $pkg_script ]]; then
 		msg_err "Packaging script not found: ${pkg_script}"
 		return 1
 	fi
@@ -456,6 +507,8 @@ usage() {
 qBittorrent-ShieldEdition live-patch & build manager (Paper-style Bash workflow)
 
 Usage:
+  ./shield.bash checkout [version]         Open qbittorrent-<version> with all patches applied
+                                           Edit there, git commit, then git rebuild-patches
   ./shield.bash init [version]             Create upstream worktree & apply patches
   ./shield.bash apply [version]            Re-apply patches (requires clean, exported worktree)
   ./shield.bash rebuild [5.3.1|5.3.0] [--target common|5.3.1|5.3.0]
@@ -479,6 +532,9 @@ main() {
 	shift
 
 	case "$cmd" in
+		checkout)
+			cmd_checkout "$@"
+			;;
 		init | setup)
 			cmd_init "$@"
 			;;
