@@ -35,10 +35,10 @@ permissions:
   contents: read
 
 env:
-  VERSION: ${{ inputs.version || (github.event_name == 'push' && '5.3.1') || 'all' }}
+  VERSION: ${{ inputs.version || (github.event_name == 'push' && '5.3.0') || 'all' }}
   PLATFORM: ${{ inputs.platform || 'all' }}
   ARCH: ${{ inputs.arch || 'all' }}
-  LT: ${{ inputs.libtorrent || (github.event_name == 'push' && '2.0') || 'all' }}
+  LT: ${{ inputs.libtorrent || (github.event_name == 'push' && '1.2') || 'all' }}
 
 jobs:
   check:

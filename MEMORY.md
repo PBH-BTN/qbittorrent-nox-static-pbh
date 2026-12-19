@@ -8,6 +8,7 @@
 - **当前里程碑**：后端反吸血、WebUI 反吸血选项卡（补丁 `0009`）、`ph_socialext` 后端与 WebUI 扩展（补丁 `0010`–`0011`）、现场补丁工作流、四格式打包（`deb`/`spk`/`fpk`/`docker`）、本地/CI 共享入口及 `x86_64` 8 补丁静态交付物均已完成并验证。
 
 ## 关键技术决策
+- **桌面版打包**：`gui_build.yml` 调度 Windows x86_64、Linux 与 macOS 双架构工作流。使用 `shield.bash init` 在独立目录生成源码包，按 `gui_dependencies.json` 锁定上游提交。配置与原生 Qt 功能边界见 `gui_build.md` 和 `NOTE.md`。GUI 启动测试必须配置临时 WebUI 密码，单独设置本机免认证不足以启动服务。
 - **需求与规范目录**：需求目标、协议规范统一归档在 `specs/`（`specs/goal.md`、`specs/private-protocol.md`），避免与上游 `docs/` Astro 站点混淆。
 - **现场补丁工作流**：`./shield.bash checkout [版本]` 将完整源码工作区 `.work/qbittorrent-<版本>` 暴露为根目录同名链接，复用已有开发现场。源码中正常提交后用 `git rebuild-patches` 导出，根仓库只提交补丁（`patches/shield/common/` 下 11 个），详见 `SHIELD.md`。别名配置在项目的上游镜像，不改全局 Git 配置。两个上游驱动脚本除 `qbt_legacy_mode` 默认值（`no` vs `yes`）外保持一致。
 - **插件化边界**：Peer 过滤、BEP-10 原始 `v` 捕获、私有种子 `(PTMode)` 后缀、未知 Peer 拒绝与 Shadow Ban 均通过内置 `lt::torrent_plugin` / `lt::peer_plugin`（`NativeTorrentExtension`）实现，不修改 libtorrent 源码，不新建动态插件框架。
