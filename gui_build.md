@@ -1,6 +1,6 @@
 # ShieldEdition 桌面版构建
 
-在 GitHub Actions 选择 **GUI build and packages** 并手动运行。日常验证可选一个平台、一个版本和一条 libtorrent 分支。选择全部会展开 20 个编译任务，交付 32 个文件。PR 仅检查脚本、矩阵和补丁。工作流只上传 Actions Artifacts，不创建 Release。
+工作流进入默认分支后，在 GitHub Actions 选择 **GUI build and packages** 并手动运行。日常验证可选一个平台、一个版本和一条 libtorrent 分支。选择全部会展开 20 个编译任务，交付 32 个文件。PR 仅检查脚本、矩阵和补丁。工作流只上传 Actions Artifacts，不创建 Release。
 
 | 输入 | 可选值 |
 | --- | --- |

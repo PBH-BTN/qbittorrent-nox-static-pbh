@@ -17,6 +17,11 @@
 - **构建与打包一致性**：`scripts/build-static.bash` 与 `packaging/package-{deb,spk,fpk,docker,all}.bash` 供本地手动与 `.github/workflows/shield-build.yml` 共用（`scripts/ci-matrix.py` 生成 56 组构建矩阵并按平台支持矩阵分发格式）。FPK 固定使用官方 `fnpack` `1.3.4`（已核验 SHA-256），默认生成未签名本地调试包，正式签名需配合 `--fpk-sign`。
 - **当前交付边界**：WebUI 反吸血选项卡（`0009`）与 `ph_socialext` 后端/WebUI（`0010`–`0011`）已完成并通过 Code Review 与双 LT 调试构建实测；`dist/` 中的 x86_64 静态交付物仍为 8 补丁基线，待按需重编静态产物并提交根仓库。
 
+## GUI 验证基线（11 个补丁）
+- GitHub Actions 按平台分三次跑完 5.3.0、5.3.1 与 LT 1.2、2.0 的 20 个组合。Windows x86_64 的 EXE 和 ZIP 共 8 个文件，Linux 双架构的 DEB 和 AppImage 共 16 个文件，macOS 双架构的 DMG 共 8 个文件。三份 SHA-256 清单均通过验证。
+- 从包内启动客户端，通过回环 WebUI 读写 `shield_ignore_private_torrents`。Windows 执行了静默安装和卸载，Linux 运行解包后的程序，macOS 挂载镜像后启动。未验证真实桌面交互、Windows 正式签名或 Apple 公证。
+- 5.3.0 单独构建时必须先在同一临时镜像重放 5.3.1 补丁，供 `0011` 对中文翻译执行三方合并。Debian 13 必须显式安装 `qt6-svg-plugins`。Windows 便携目录含说明文件，防止 ZIP 工具忽略空目录。
+
 ## 已验证基线（x86_64，8 补丁静态 + 11 补丁调试构建）
 - **补丁与脚本回归**：全部 11 个补丁在 `5.3.1` 与 `5.3.0` 上均干净应用（`bash shield.bash check-patches`）；`tests/patch-workflow.bash`、`tests/build-static-inputs.bash`、`tests/build-static-modules.bash`、`tests/test-ci-matrix.py`、`shellcheck -x` 与 `shield-build.yml` 的 `actionlint` 均通过（继承的上游旧工作流保留 62 条原有基线诊断）。
 - **源码开发往返**：在隔离的真实 `5.3.1` 源码上，原 11 个补丁重新导出逐字节一致；新增临时提交后导出的 12 个补丁在两个目标版本均可应用，`5.3.1` 重放前后 Git 树相同。回归覆盖链接根目录和子目录导出、重入保留现场、中间补丁冲突后 `git am --continue` 续接剩余提交。
