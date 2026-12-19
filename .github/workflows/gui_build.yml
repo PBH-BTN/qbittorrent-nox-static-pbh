@@ -47,7 +47,6 @@ jobs:
       linux: ${{ steps.select.outputs.linux }}
       windows: ${{ steps.select.outputs.windows }}
       macos: ${{ steps.select.outputs.macos }}
-      versions: ${{ steps.select.outputs.versions }}
       qt: ${{ steps.select.outputs.qt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,18 +65,15 @@ jobs:
   source:
     needs: check
     runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        version: ${{ fromJSON(needs.check.outputs.versions) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: bash scripts/gui_prepare.bash "${{ matrix.version }}"
+      - run: bash scripts/gui_prepare.bash "$VERSION"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request'
         with:
-          name: gui_source_${{ matrix.version }}
+          name: gui_source
           path: .work/gui_source_*.tar.gz*
           include-hidden-files: true
           if-no-files-found: error

@@ -60,5 +60,4 @@ if __name__ == "__main__":
 	else:
 		for system, entries in matrix.items():
 			print(system + "=" + json.dumps(entries, separators=(",", ":")))
-		print("versions=" + json.dumps(sorted({j["version"] for rows in matrix.values() for j in rows})))
 		print("qt=" + LOCK["qt"])
