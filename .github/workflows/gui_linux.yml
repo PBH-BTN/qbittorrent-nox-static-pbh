@@ -1,0 +1,54 @@
+name: GUI linux
+on:
+  workflow_call:
+    inputs:
+      job:
+        required: true
+        type: string
+      use_cache:
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ${{ fromJSON(inputs.job).runner }}
+    container: debian:trixie-slim
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ fromJSON(inputs.job).version }}
+      ARCH: ${{ fromJSON(inputs.job).arch }}
+      LT: ${{ fromJSON(inputs.job).lt }}
+      PACKAGE: ${{ fromJSON(inputs.job).name }}
+    steps:
+      - name: Install native Qt and packaging tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git ca-certificates curl cmake ninja-build g++ pkg-config libboost-dev libssl-dev zlib1g-dev \
+            qt6-base-dev qt6-base-private-dev qt6-tools-dev qt6-tools-dev-tools qt6-svg-dev \
+            qt6-translations-l10n libqt6sql6-sqlite qt6-image-formats-plugins xvfb xauth python3 \
+            file squashfs-tools libxcb-cursor0 dpkg-dev zstd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gui_source_${{ env.VERSION }}
+          path: .work
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.use_cache
+        with:
+          path: .work/deps
+          key: gui_${{ fromJSON(inputs.job).runner }}_${{ env.LT }}_${{ hashFiles('gui_dependencies.json', 'scripts/gui_build.py', '.github/workflows/gui_linux.yml') }}
+      - name: Compile GUI and package
+        run: |
+          python3 scripts/gui_build.py "$VERSION" "$LT" "$ARCH"
+          bash packaging/gui/gui_linux.bash "$PACKAGE" "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.PACKAGE }}
+          path: .work/packages/*
+          if-no-files-found: error
