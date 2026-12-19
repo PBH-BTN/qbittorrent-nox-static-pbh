@@ -36,7 +36,7 @@ permissions:
 
 env:
   VERSION: ${{ inputs.version || 'all' }}
-  PLATFORM: ${{ inputs.platform || (github.event_name == 'push' && 'macos') || 'all' }}
+  PLATFORM: ${{ inputs.platform || (github.event_name == 'push' && 'windows') || 'all' }}
   ARCH: ${{ inputs.arch || 'all' }}
   LT: ${{ inputs.libtorrent || 'all' }}
 

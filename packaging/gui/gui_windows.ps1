@@ -21,9 +21,10 @@ $manifest += Get-ChildItem stage -Recurse -Directory | Sort-Object FullName -Des
 Set-Content gui_uninstall.nsh $manifest
 & "${env:ProgramFiles(x86)}/NSIS/makensis.exe" /NOCD "/DOUTPUT=$setup" ../packaging/gui/gui_windows.nsi
 New-Item -ItemType Directory -Path stage/profile | Out-Null
+Set-Content stage/profile/gui_portable.txt 'Keep this directory beside qbittorrent.exe to enable portable mode.'
 Compress-Archive -Path stage/* -DestinationPath "packages/${Name}_portable.zip"
 Expand-Archive "packages/${Name}_portable.zip" extracted
-if (!(Test-Path extracted/profile)) { throw "Missing portable profile" }
+if (!(Test-Path extracted/profile/gui_portable.txt)) { throw "Missing portable profile" }
 $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$(Split-Path (Get-Command python).Source)"
 python ../tests/gui_smoke.py extracted/qbittorrent.exe
 $install = Start-Process $setup -ArgumentList '/S',"/D=$PWD\installed" -Wait -PassThru
