@@ -60,6 +60,9 @@ Session\InterfaceAddress=127.0.0.1
 				if attempt == 59:
 					raise
 				time.sleep(1)
+		with client.open(f"http://127.0.0.1:{port}/", timeout=4) as page:
+			if b"<title>qBittorrent-ShieldEdition WebUI</title>" not in page.read():
+				raise RuntimeError("Unexpected WebUI branding")
 		key = "shield_ignore_private_torrents"
 		target = not prefs[key]
 		request("setPreferences", json=json.dumps({key: target}))
@@ -67,7 +70,8 @@ Session\InterfaceAddress=127.0.0.1
 			raise RuntimeError("Shield preference did not persist")
 		print("GUI and Shield WebUI OK", request("version"))
 		request("shutdown", unused="1")
-		proc.wait(timeout=20)
+		if proc.wait(timeout=20) != 0:
+			raise RuntimeError(f"GUI crashed during shutdown: {proc.returncode}")
 	finally:
 		if proc.poll() is None:
 			proc.kill()

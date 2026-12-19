@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Sun, 20 Dec 2026 05:40:31 +0800
+Subject: [PATCH] Shield: Brand desktop and WebUI as qBittorrent-ShieldEdition
+
+---
+ dist/mac/Info.plist                                |  4 ++--
+ dist/unix/org.qbittorrent.qBittorrent.metainfo.xml |  2 +-
+ src/app/CMakeLists.txt                             |  2 +-
+ src/app/application.cpp                            |  2 ++
+ src/app/main.cpp                                   | 10 ++++++----
+ src/base/net/dnsupdater.cpp                        |  4 ++--
+ src/base/version.h.in                              |  1 +
+ src/gui/aboutdialog.cpp                            |  4 +++-
+ src/gui/mainwindow.cpp                             |  2 +-
+ src/gui/programupdater.cpp                         |  2 +-
+ src/qbittorrent.rc                                 |  4 ++--
+ src/webui/www/private/index.html                   |  6 +++---
+ src/webui/www/private/scripts/client.js            |  2 +-
+ src/webui/www/private/scripts/mocha-init.js        |  2 +-
+ src/webui/www/private/views/about.html             |  8 ++++++--
+ src/webui/www/public/index.html                    |  8 ++++----
+ 16 files changed, 37 insertions(+), 26 deletions(-)
+
+diff --git a/dist/mac/Info.plist b/dist/mac/Info.plist
+index 2fe7cae..549f4f0 100644
+--- a/dist/mac/Info.plist
++++ b/dist/mac/Info.plist
+@@ -5,7 +5,7 @@
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>en</string>
+ 	<key>CFBundleDisplayName</key>
+-	<string>qBittorrent</string>
++	<string>qBittorrent-ShieldEdition</string>
+ 	<key>CFBundleDocumentTypes</key>
+ 	<array>
+ 		<dict>
+@@ -71,7 +71,7 @@
+ 		</dict>
+ 	</array>
+ 	<key>CFBundleName</key>
+-	<string>qBittorrent</string>
++	<string>qBittorrent-ShieldEdition</string>
+ 	<key>CFBundleIconFile</key>
+ 	<string>qbittorrent_mac.icns</string>
+ 	<key>CFBundleInfoDictionaryVersion</key>
+diff --git a/dist/unix/org.qbittorrent.qBittorrent.metainfo.xml b/dist/unix/org.qbittorrent.qBittorrent.metainfo.xml
+index ff32c73..e8596f2 100644
+--- a/dist/unix/org.qbittorrent.qBittorrent.metainfo.xml
++++ b/dist/unix/org.qbittorrent.qBittorrent.metainfo.xml
+@@ -4,7 +4,7 @@
+   <id>org.qbittorrent.qBittorrent</id>
+   <metadata_license>CC0-1.0</metadata_license>
+   <project_license>GPL-3.0-or-later and OpenSSL</project_license>
+-  <name>qBittorrent</name>
++  <name>qBittorrent-ShieldEdition</name>
+   <summary>An open-source Bittorrent client</summary>
+   <description>
+     <p>
+diff --git a/src/app/CMakeLists.txt b/src/app/CMakeLists.txt
+index acb8378..965f5b1 100644
+--- a/src/app/CMakeLists.txt
++++ b/src/app/CMakeLists.txt
+@@ -107,7 +107,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+     set(MACOSX_DEPLOYMENT_TARGET ${CMAKE_OSX_DEPLOYMENT_TARGET})
+     set_target_properties(qbt_app PROPERTIES
+         MACOSX_BUNDLE ON
+-        MACOSX_BUNDLE_BUNDLE_NAME "qBittorrent"
++        MACOSX_BUNDLE_BUNDLE_NAME "qBittorrent-ShieldEdition"
+         MACOSX_BUNDLE_INFO_PLIST ${qBittorrent_SOURCE_DIR}/dist/mac/Info.plist
+     )
+     target_sources(qbt_app PRIVATE
+diff --git a/src/app/application.cpp b/src/app/application.cpp
+index 68baa43..cd3861e 100644
+--- a/src/app/application.cpp
++++ b/src/app/application.cpp
+@@ -320,6 +320,7 @@ Application::Application(int &argc, char **argv)
+     setApplicationName(u"qBittorrent"_s);
+     setOrganizationDomain(u"qbittorrent.org"_s);
+ #if !defined(DISABLE_GUI)
++    setApplicationDisplayName(QStringLiteral(QBT_DISPLAY_NAME));
+     setDesktopFileName(u"org.qbittorrent.qBittorrent"_s);
+     setQuitOnLastWindowClosed(false);
+     setQuitLockEnabled(false);
+@@ -363,6 +364,7 @@ Application::Application(int &argc, char **argv)
+ #endif
+ 
+     LogMsg(tr("qBittorrent %1 started. Process ID: %2", "qBittorrent v3.2.0alpha started")
++        .replace(u"qBittorrent"_s, QStringLiteral(QBT_DISPLAY_NAME))
+         .arg(QStringLiteral(QBT_VERSION), QString::number(QCoreApplication::applicationPid())));
+     if (portableModeEnabled)
+     {
+diff --git a/src/app/main.cpp b/src/app/main.cpp
+index c844ea4..a6665f3 100644
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -133,7 +133,7 @@ namespace
+ #if !defined(Q_OS_WIN) || defined(DISABLE_GUI)
+     void displayVersion()
+     {
+-        printf("%s %s\n", qUtf8Printable(qApp->applicationName()), QBT_VERSION);
++        printf("%s %s\n", QBT_DISPLAY_NAME, QBT_VERSION);
+     }
+ #endif
+ 
+@@ -142,10 +142,12 @@ namespace
+     {
+         QPixmap splashImg(u":/icons/splash.png"_s);
+         QPainter painter(&splashImg);
+-        const auto version = QStringLiteral(QBT_VERSION);
++        const auto version = QStringLiteral("ShieldEdition " QBT_VERSION);
+         painter.setPen(QPen(Qt::white));
+-        painter.setFont(QFont(u"Arial"_s, 22, QFont::Black));
+-        painter.drawText(224 - painter.fontMetrics().horizontalAdvance(version), 270, version);
++        QFont font(u"Arial"_s, -1, QFont::Bold);
++        font.setPixelSize(16);
++        painter.setFont(font);
++        painter.drawText(QRect(8, 242, 216, 34), Qt::AlignCenter, version);
+         QSplashScreen *splash = new QSplashScreen(splashImg);
+         splash->show();
+         QTimer::singleShot(1500ms, Qt::CoarseTimer, splash, &QObject::deleteLater);
+diff --git a/src/base/net/dnsupdater.cpp b/src/base/net/dnsupdater.cpp
+index f3ed372..76aea53 100644
+--- a/src/base/net/dnsupdater.cpp
++++ b/src/base/net/dnsupdater.cpp
+@@ -78,7 +78,7 @@ void DNSUpdater::checkPublicIP()
+     Q_ASSERT(m_state == OK);
+ 
+     DownloadManager::instance()->download(
+-            DownloadRequest(u"https://checkip.dyndns.org"_s).userAgent(QStringLiteral("qBittorrent/" QBT_VERSION_2))
++            DownloadRequest(u"https://checkip.dyndns.org"_s).userAgent(QStringLiteral(QBT_DISPLAY_NAME "/" QBT_VERSION_2))
+             , Preferences::instance()->useProxyForGeneralPurposes(), this, &DNSUpdater::ipRequestFinished);
+ 
+     m_lastIPCheckTime = QDateTime::currentDateTime();
+@@ -126,7 +126,7 @@ void DNSUpdater::updateDNSService()
+ 
+     m_lastIPCheckTime = QDateTime::currentDateTime();
+     DownloadManager::instance()->download(
+-            DownloadRequest(getUpdateUrl()).userAgent(QStringLiteral("qBittorrent/" QBT_VERSION_2))
++            DownloadRequest(getUpdateUrl()).userAgent(QStringLiteral(QBT_DISPLAY_NAME "/" QBT_VERSION_2))
+             , Preferences::instance()->useProxyForGeneralPurposes(), this, &DNSUpdater::ipUpdateFinished);
+ }
+ 
+diff --git a/src/base/version.h.in b/src/base/version.h.in
+index 85f3d05..f7097af 100644
+--- a/src/base/version.h.in
++++ b/src/base/version.h.in
+@@ -43,5 +43,6 @@
+ #define PROJECT_VERSION QBT_STRINGIFY(QBT_VERSION_MAJOR.QBT_VERSION_MINOR.QBT_VERSION_BUGFIX) QBT_VERSION_STATUS
+ #endif
+ 
++#define QBT_DISPLAY_NAME "qBittorrent-ShieldEdition"
+ #define QBT_VERSION "v" PROJECT_VERSION
+ #define QBT_VERSION_2 PROJECT_VERSION
+diff --git a/src/gui/aboutdialog.cpp b/src/gui/aboutdialog.cpp
+index 1eb23e4..f6d7013 100644
+--- a/src/gui/aboutdialog.cpp
++++ b/src/gui/aboutdialog.cpp
+@@ -56,7 +56,8 @@ AboutDialog::AboutDialog(QWidget *parent)
+     m_ui->setupUi(this);
+ 
+     // Title
+-    m_ui->labelName->setText(QStringLiteral("<b><h2>qBittorrent " QBT_VERSION " (%1-bit)</h2></b>").arg(QT_POINTER_SIZE * 8));
++    setWindowTitle(windowTitle().replace(u"qBittorrent"_s, QStringLiteral(QBT_DISPLAY_NAME)));
++    m_ui->labelName->setText(QStringLiteral("<b><h2>" QBT_DISPLAY_NAME " " QBT_VERSION " (%1-bit)</h2></b>").arg(QT_POINTER_SIZE * 8));
+ 
+     m_ui->logo->setPixmap(UIThemeManager::instance()->getScaledPixmap(u"qbittorrent-tray"_s, 32));
+ 
+@@ -66,6 +67,7 @@ AboutDialog::AboutDialog(QWidget *parent)
+         u"%1\n\n"
+         u"%2\n\n"
+         u"<table>"
++        u"<tr><td>ShieldEdition:</td><td><a href=\"https://github.com/PBH-BTN/qbittorrent-nox-static-pbh\">GitHub</a></td></tr>"
+         u"<tr><td>%3</td><td><a href=\"https://www.qbittorrent.org\">https://www.qbittorrent.org</a></td></tr>"
+         u"<tr><td>%4</td><td><a href=\"https://forum.qbittorrent.org\">https://forum.qbittorrent.org</a></td></tr>"
+         u"<tr><td>%5</td><td><a href=\"https://bugs.qbittorrent.org\">https://bugs.qbittorrent.org</a></td></tr>"
+diff --git a/src/gui/mainwindow.cpp b/src/gui/mainwindow.cpp
+index f78787e..c254b50 100644
+--- a/src/gui/mainwindow.cpp
++++ b/src/gui/mainwindow.cpp
+@@ -593,7 +593,7 @@ void MainWindow::setTitleSuffix(const QString &suffix)
+ {
+     const auto emDash = QChar(0x2014);
+     const QString separator = u' ' + emDash + u' ';
+-    m_windowTitle = QStringLiteral("qBittorrent " QBT_VERSION)
++    m_windowTitle = QStringLiteral(QBT_DISPLAY_NAME " " QBT_VERSION)
+         + (!suffix.isEmpty() ? (separator + suffix) : QString());
+ 
+     refreshWindowTitle();
+diff --git a/src/gui/programupdater.cpp b/src/gui/programupdater.cpp
+index bc193d4..4e61b67 100644
+--- a/src/gui/programupdater.cpp
++++ b/src/gui/programupdater.cpp
+@@ -71,7 +71,7 @@ void ProgramUpdater::checkForUpdates()
+ {
+     // Don't change this User-Agent. In case our updater goes haywire,
+     // the filehost can identify it and contact us.
+-    const auto USER_AGENT = QStringLiteral("qBittorrent/" QBT_VERSION_2 " ProgramUpdater (www.qbittorrent.org)");
++    const auto USER_AGENT = QStringLiteral(QBT_DISPLAY_NAME "/" QBT_VERSION_2 " ProgramUpdater (www.qbittorrent.org)");
+     const auto QBT_MAIN_URL = u"https://www.qbittorrent.org/versions.json"_s;
+     const auto QBT_BACKUP_URL = u"https://qbittorrent.github.io/qBittorrent-website/versions.json"_s;
+ 
+diff --git a/src/qbittorrent.rc b/src/qbittorrent.rc
+index 997fb63..532c0c0 100644
+--- a/src/qbittorrent.rc
++++ b/src/qbittorrent.rc
+@@ -32,12 +32,12 @@ BEGIN
+         BLOCK "040904B0"
+         BEGIN
+             VALUE "CompanyName",      "The qBittorrent Project"
+-            VALUE "FileDescription",  "qBittorrent - A Bittorrent Client"
++            VALUE "FileDescription",  QBT_DISPLAY_NAME
+             VALUE "FileVersion",      VER_FILEVERSION_STR
+             VALUE "InternalName",     "qbittorrent"
+             VALUE "LegalCopyright",   "Copyright ©2006-2026 The qBittorrent Project"
+             VALUE "OriginalFilename", "qbittorrent.exe"
+-            VALUE "ProductName",      "qBittorrent"
++            VALUE "ProductName",      QBT_DISPLAY_NAME
+             VALUE "ProductVersion",   VER_PRODUCTVERSION_STR
+         END
+     END
+diff --git a/src/webui/www/private/index.html b/src/webui/www/private/index.html
+index ec4adae..1155425 100644
+--- a/src/webui/www/private/index.html
++++ b/src/webui/www/private/index.html
+@@ -5,11 +5,11 @@
+ <head>
+     <meta charset="UTF-8">
+     <meta http-equiv="X-UA-Compatible" content="IE=10">
+-    <meta name="application-name" content="qBittorrent">
+-    <meta name="description" content="qBittorrent WebUI">
++    <meta name="application-name" content="qBittorrent-ShieldEdition">
++    <meta name="description" content="qBittorrent-ShieldEdition WebUI">
+     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+ 
+-    <title>qBittorrent WebUI</title>
++    <title>qBittorrent-ShieldEdition WebUI</title>
+ 
+     <link rel="icon" type="image/png" href="images/qbittorrent32.png" sizes="32x32">
+     <link rel="icon" type="image/svg+xml" href="images/qbittorrent-tray.svg" sizes="any">
+diff --git a/src/webui/www/private/scripts/client.js b/src/webui/www/private/scripts/client.js
+index 48c2697..4278f1e 100644
+--- a/src/webui/www/private/scripts/client.js
++++ b/src/webui/www/private/scripts/client.js
+@@ -142,7 +142,7 @@ window.qBittorrent.Client ??= (() => {
+         let suffix = window.qBittorrent.Cache.preferences.get()["app_instance_name"] || "";
+         if (suffix.length > 0)
+             suffix = ` ${emDash} ${suffix}`;
+-        const title = `qBittorrent ${qbtVersion} QBT_TR(WebUI)QBT_TR[CONTEXT=OptionsDialog]${suffix}`;
++        const title = `qBittorrent-ShieldEdition ${qbtVersion} QBT_TR(WebUI)QBT_TR[CONTEXT=OptionsDialog]${suffix}`;
+         return title;
+     };
+ 
+diff --git a/src/webui/www/private/scripts/mocha-init.js b/src/webui/www/private/scripts/mocha-init.js
+index 2ae6455..90825d5 100644
+--- a/src/webui/www/private/scripts/mocha-init.js
++++ b/src/webui/www/private/scripts/mocha-init.js
+@@ -1404,7 +1404,7 @@ const initializeWindows = () => {
+         new MochaUI.Window({
+             id: id,
+             icon: "images/qbittorrent-tray.svg",
+-            title: "QBT_TR(About qBittorrent)QBT_TR[CONTEXT=AboutDialog]",
++            title: "QBT_TR(About qBittorrent)QBT_TR[CONTEXT=AboutDialog]".replace("qBittorrent", "qBittorrent-ShieldEdition"),
+             loadMethod: "xhr",
+             contentURL: "views/about.html?v=${CACHEID}",
+             require: {
+diff --git a/src/webui/www/private/views/about.html b/src/webui/www/private/views/about.html
+index aa12940..9ea42cf 100644
+--- a/src/webui/www/private/views/about.html
++++ b/src/webui/www/private/views/about.html
+@@ -2,12 +2,16 @@
+     <img src="images/mascot.png" style="float: left;" alt="QBT_TR(qBittorrent Mascot)QBT_TR[CONTEXT=AboutDialog]">
+     <div>
+         <img src="images/qbittorrent-tray.svg" style="float: left; height: 1.5em;" alt="QBT_TR(qBittorrent icon)QBT_TR[CONTEXT=AboutDialog]">
+-        <h3 id="qbittorrentVersion">qBittorrent</h3>
++        <h3 id="qbittorrentVersion">qBittorrent-ShieldEdition</h3>
+     </div>
+     <p>QBT_TR(An advanced BitTorrent client programmed in C++, based on Qt toolkit and libtorrent-rasterbar.)QBT_TR[CONTEXT=AboutDialog]</p>
+     <p>Copyright © 2006-2026 The qBittorrent project</p>
+     <table>
+         <tbody>
++            <tr>
++                <td>ShieldEdition:</td>
++                <td><a href="https://github.com/PBH-BTN/qbittorrent-nox-static-pbh" target="_blank" rel="noopener">GitHub</a></td>
++            </tr>
+             <tr>
+                 <td>QBT_TR(Home Page:)QBT_TR[CONTEXT=AboutDialog]</td>
+                 <td><a href="https://www.qbittorrent.org" target="_blank">https://www.qbittorrent.org</a></td>
+@@ -855,7 +859,7 @@
+         const qbtVersion = window.parent.qBittorrent.Cache.qbtVersion.get();
+         const buildInfo = window.parent.qBittorrent.Cache.buildInfo.get();
+ 
+-        document.getElementById("qbittorrentVersion").textContent = `qBittorrent ${qbtVersion} QBT_TR(WebUI)QBT_TR[CONTEXT=OptionsDialog]`;
++        document.getElementById("qbittorrentVersion").textContent = `qBittorrent-ShieldEdition ${qbtVersion} QBT_TR(WebUI)QBT_TR[CONTEXT=OptionsDialog]`;
+         document.getElementById("qtVersion").textContent = buildInfo.qt;
+         document.getElementById("libtorrentVersion").textContent = buildInfo.libtorrent;
+         document.getElementById("boostVersion").textContent = buildInfo.boost;
+diff --git a/src/webui/www/public/index.html b/src/webui/www/public/index.html
+index a9e748c..cd4a6f1 100644
+--- a/src/webui/www/public/index.html
++++ b/src/webui/www/public/index.html
+@@ -4,10 +4,10 @@
+ <head>
+     <meta charset="UTF-8">
+     <meta name="color-scheme" content="light dark">
+-    <meta name="description" content="qBittorrent WebUI">
++    <meta name="description" content="qBittorrent-ShieldEdition WebUI">
+     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+ 
+-    <title>QBT_TR(qBittorrent WebUI)QBT_TR[CONTEXT=Login]</title>
++    <title>qBittorrent-ShieldEdition QBT_TR(WebUI)QBT_TR[CONTEXT=OptionsDialog]</title>
+ 
+     <link rel="icon" type="image/png" href="images/qbittorrent32.png">
+     <link rel="icon" type="image/svg+xml" href="images/qbittorrent-tray.svg">
+@@ -24,9 +24,9 @@
+         <h1>QBT_TR(JavaScript Required! You must enable JavaScript for the WebUI to work properly)QBT_TR[CONTEXT=Login]</h1>
+     </noscript>
+     <div id="main">
+-        <h1>QBT_TR(qBittorrent WebUI)QBT_TR[CONTEXT=Login]</h1>
++        <h1>qBittorrent-ShieldEdition QBT_TR(WebUI)QBT_TR[CONTEXT=OptionsDialog]</h1>
+         <div id="logo" class="col">
+-            <img src="images/qbittorrent-tray.svg" alt="qBittorrent logo">
++            <img src="images/qbittorrent-tray.svg" alt="qBittorrent-ShieldEdition logo">
+         </div>
+         <div id="formplace" class="col">
+             <form id="loginform">

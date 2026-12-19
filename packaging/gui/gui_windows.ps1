@@ -4,6 +4,9 @@ $PSNativeCommandUseErrorActionPreference = $true
 Set-Location "$PSScriptRoot/../../.work"
 New-Item -ItemType Directory -Path stage | Out-Null
 Copy-Item build/qbittorrent.exe stage/
+if ((Get-Item stage/qbittorrent.exe).VersionInfo.ProductName -ne 'qBittorrent-ShieldEdition') {
+	throw "Unexpected Windows product name"
+}
 windeployqt --release --no-compiler-runtime --no-opengl-sw stage/qbittorrent.exe
 Copy-Item "$env:VCToolsRedistDir/x64/Microsoft.VC*.CRT/*.dll" stage/
 Copy-Item source/dist/windows/license.txt stage/

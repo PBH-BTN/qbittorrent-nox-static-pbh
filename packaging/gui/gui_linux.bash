@@ -6,6 +6,8 @@ name="${1:?missing package name}"
 version="${2:?missing version}"
 arch="$(dpkg --print-architecture)" || exit 1
 cmake --install build --prefix "$PWD/deb/usr" || exit 1
+sed -Ei 's/^(Name(\[[^]]+\])?)=qBittorrent$/\1=qBittorrent-ShieldEdition/' \
+	deb/usr/share/applications/org.qbittorrent.qBittorrent.desktop || exit 1
 mkdir -p deb/DEBIAN debian || exit 1
 touch debian/control || exit 1
 depends="$(dpkg-shlibdeps -O deb/usr/bin/qbittorrent)" || exit 1
@@ -18,7 +20,7 @@ Section: net
 Priority: optional
 Conflicts: qbittorrent
 Depends: ${depends#shlibs:Depends=}, qt6-qpa-plugins, libqt6sql6-sqlite, qt6-svg-plugins, libxcb-cursor0
-Description: qBittorrent ShieldEdition desktop client
+Description: qBittorrent-ShieldEdition desktop client
 EOF
 dpkg-deb --root-owner-group --build deb "packages/$name.deb" || exit 1
 mkdir -p AppDir/usr/lib || exit 1

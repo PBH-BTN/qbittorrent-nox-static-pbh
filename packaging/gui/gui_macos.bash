@@ -16,7 +16,7 @@ codesign --force --deep --sign - "$app" || exit 1
 codesign --verify --deep --strict "$app" || exit 1
 ln -s /Applications image/Applications || exit 1
 dmg="packages/$name.dmg"
-hdiutil create -fs HFS+ -srcfolder image -volname ShieldEdition "$dmg" || exit 1
+hdiutil create -fs HFS+ -srcfolder image -volname qBittorrent-ShieldEdition "$dmg" || exit 1
 hdiutil verify "$dmg" || exit 1
 hdiutil attach -readonly -nobrowse -mountpoint "$PWD/mounted" "$dmg" || exit 1
 trap 'hdiutil detach "$PWD/mounted"' EXIT
