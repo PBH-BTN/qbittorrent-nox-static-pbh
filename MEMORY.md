@@ -17,22 +17,26 @@
 - **构建与打包一致性**：`scripts/build-static.bash` 与 `packaging/package-{deb,spk,fpk,docker,all}.bash` 供本地手动与 `.github/workflows/shield-build.yml` 共用（`scripts/ci-matrix.py` 生成 56 组构建矩阵并按平台支持矩阵分发格式）。FPK 固定使用官方 `fnpack` `1.3.4`（已核验 SHA-256），默认生成未签名本地调试包，正式签名需配合 `--fpk-sign`。
 - **当前交付边界**：WebUI 反吸血选项卡（`0009`）与 `ph_socialext` 后端/WebUI（`0010`–`0011`）已完成并通过 Code Review 与双 LT 调试构建实测；`dist/` 中的 x86_64 静态交付物仍为 8 补丁基线，待按需重编静态产物并提交根仓库。
 
+## 桌面版与 PR #1
+- 共享补丁 `0011` 的中文翻译已改用两个版本共有的上下文。两版干净源码均可直接应用 14 个补丁，不再依赖预先检出另一版本。补丁 `0012` 统一显示名称，保留配置目录、程序文件名和 WebAPI 版本格式。`0013` 按订阅来源保留缓存并同步匿名模式与扩展发送，`0014` 在 Qt 选项和用户列表复用 Session 和 PeerInfo。
+- Debian 13 容器内的 5.3.1 LT2 调试版已通过 46 项本地握手及 API 断言，并在虚拟显示器上验证简体中文设置页、规则保存与 WebAPI 回读。
+
 ## GUI 验证基线（11 个补丁）
 - GitHub Actions 按平台分三次跑完 5.3.0、5.3.1 与 LT 1.2、2.0 的 20 个组合。Windows x86_64 的 EXE 和 ZIP 共 8 个文件，Linux 双架构的 DEB 和 AppImage 共 16 个文件，macOS 双架构的 DMG 共 8 个文件。三份 SHA-256 清单均通过验证。
 - 从包内启动客户端，通过回环 WebUI 读写 `shield_ignore_private_torrents`。Windows 执行了静默安装和卸载，Linux 运行解包后的程序，macOS 挂载镜像后启动。未验证真实桌面交互、Windows 正式签名或 Apple 公证。
-- 5.3.0 单独构建时必须先在同一临时镜像重放 5.3.1 补丁，供 `0011` 对中文翻译执行三方合并。Debian 13 必须显式安装 `qt6-svg-plugins`。Windows 便携目录含说明文件，防止 ZIP 工具忽略空目录。
+- 原生界面与品牌变更前的验证基线见上。Debian 13 必须显式安装 `qt6-svg-plugins`。Windows 便携目录含说明文件，防止 ZIP 工具忽略空目录。
 
 ## 已验证基线（x86_64，8 补丁静态 + 11 补丁调试构建）
 - **补丁与脚本回归**：全部 11 个补丁在 `5.3.1` 与 `5.3.0` 上均干净应用（`bash shield.bash check-patches`）；`tests/patch-workflow.bash`、`tests/build-static-inputs.bash`、`tests/build-static-modules.bash`、`tests/test-ci-matrix.py`、`shellcheck -x` 与 `shield-build.yml` 的 `actionlint` 均通过（继承的上游旧工作流保留 62 条原有基线诊断）。
 - **源码开发往返**：在隔离的真实 `5.3.1` 源码上，原 11 个补丁重新导出逐字节一致；新增临时提交后导出的 12 个补丁在两个目标版本均可应用，`5.3.1` 重放前后 Git 树相同。回归覆盖链接根目录和子目录导出、重入保留现场、中间补丁冲突后 `git am --continue` 续接剩余提交。
 - **WebUI 反吸血与 `ph_socialext`（11 补丁双 LT 调试构建）**：
-  - LT2（`2.0.11`，`.work/build-webui-verify`）与 LT1（`1.2.19`）均完成增量构建链接；8 个受影响后端实现文件通过 LT2 `TORRENT_NO_DEPRECATE` ABI3 语法编译检查（ABI3 尚未静态链接运行 11 补丁）。
-  - 双 LT 均通过 `ph_socialext` 全套 HTTP/BEP-10 集成及 Code Review 修复回归（包括 2000 次交替 ID 握手队列限额、256 KiB HTTP/256 provider 上限、`anonymousMode -> eligible` 同连接协商、磁链 `reloadTorrent` 后交换与 `ext_se_socialext_info` 回读）；`tests/runtime-antileech.py` 43/43 断言及 WebUI `en`/`zh_CN` HTTP 渲染（含 `0009`–`0011`）与 Node Mock DOM 单元测试通过。
+    - LT2（`2.0.11`，`.work/build-webui-verify`）与 LT1（`1.2.19`）均完成增量构建链接；8 个受影响后端实现文件通过 LT2 `TORRENT_NO_DEPRECATE` ABI3 语法编译检查（ABI3 尚未静态链接运行 11 补丁）。
+    - 双 LT 均通过 `ph_socialext` 全套 HTTP/BEP-10 集成及 Code Review 修复回归（包括 2000 次交替 ID 握手队列限额、256 KiB HTTP/256 provider 上限、`anonymousMode -> eligible` 同连接协商、磁链 `reloadTorrent` 后交换与 `ext_se_socialext_info` 回读）；`tests/runtime-antileech.py` 43/43 断言及 WebUI `en`/`zh_CN` HTTP 渲染（含 `0009`–`0011`）与 Node Mock DOM 单元测试通过。
 - **开发构建**：`5.3.1` 与 `5.3.0` 均已通过动态开发构建链接 LT2（`2.0.11`）与独立 prefix 的 LT1（`1.2.19`）。
 - **静态发布产物（`dist/5.3.1/lt{1.2,2.0}/x86_64/`）**：
-  - **LT1（`1.2.20.0`，static PIE）**：包含静态二进制及 `.deb`/`.spk`/`.fpk`/`.docker.tar`；通过 43/43 运行时握手/API 断言（`.work/runtime-test/static8-lt1/report.md`）及四格式封装与容器生命周期验证（`.work/verification/static8-packages/lt1/report.md`）。
-  - **LT2（`2.0.16.0`，ABI3，static PIE）**：包含静态二进制及 `.deb`/`.spk`/`.fpk`/`.docker.tar`；通过 43/43 运行时握手/API 断言及 ABI3 检查（`.work/runtime-test/static8-lt2/report.md`）及四格式封装与容器生命周期验证（`.work/verification/static8-packages/lt2/report.md`）。
-  - **校验和**：`dist/SHA256SUMS` 10/10 校验通过（`sha256sum -c`）。
+    - **LT1（`1.2.20.0`，static PIE）**：包含静态二进制及 `.deb`/`.spk`/`.fpk`/`.docker.tar`；通过 43/43 运行时握手/API 断言（`.work/runtime-test/static8-lt1/report.md`）及四格式封装与容器生命周期验证（`.work/verification/static8-packages/lt1/report.md`）。
+    - **LT2（`2.0.16.0`，ABI3，static PIE）**：包含静态二进制及 `.deb`/`.spk`/`.fpk`/`.docker.tar`；通过 43/43 运行时握手/API 断言及 ABI3 检查（`.work/runtime-test/static8-lt2/report.md`）及四格式封装与容器生命周期验证（`.work/verification/static8-packages/lt2/report.md`）。
+    - **校验和**：`dist/SHA256SUMS` 10/10 校验通过（`sha256sum -c`）。
 - **未覆盖边界**：其余 13 个目标架构尚未实编；真实 DSM/fnOS 实机与可信签名安装、真实 systemd 服务启动、30 秒缺 `v` 宽限期到期、Shadow 本地下载方向 `write_request`，以及暂停中的 WebUI 均未覆盖。
 
 ## 已知陷阱与约束

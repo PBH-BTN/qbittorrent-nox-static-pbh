@@ -1,0 +1,503 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Sun, 20 Dec 2026 06:20:29 +0800
+Subject: [PATCH] Shield: Retain subscription sources and synchronize peer
+ identity snapshots
+
+---
+ src/base/bittorrent/antileechmanager.cpp      | 137 +++++++++++-------
+ src/base/bittorrent/antileechmanager.h        |   7 +-
+ .../bittorrent/nativetorrentextension.cpp     |  13 +-
+ src/base/bittorrent/sessionimpl.cpp           |  13 +-
+ src/base/bittorrent/shieldstate.h             |  38 +++--
+ src/base/bittorrent/torrentimpl.cpp           |   6 +-
+ 6 files changed, 140 insertions(+), 74 deletions(-)
+
+diff --git a/src/base/bittorrent/antileechmanager.cpp b/src/base/bittorrent/antileechmanager.cpp
+index 8056d12..b8bf77f 100644
+--- a/src/base/bittorrent/antileechmanager.cpp
++++ b/src/base/bittorrent/antileechmanager.cpp
+@@ -32,6 +32,7 @@
+ #include <chrono>
+ #include <cstring>
+ 
++#include <QCryptographicHash>
+ #include <QHostAddress>
+ #include <QJsonDocument>
+ #include <QJsonObject>
+@@ -91,15 +92,14 @@ namespace
+         return compiled;
+     }
+ 
+-    struct ParsedIPRanges
++    QString cacheKey(const QString &url)
+     {
+-        std::vector<ShieldFilterSnapshot::IPv4Range> ipv4Ranges;
+-        std::vector<ShieldFilterSnapshot::IPv6Range> ipv6Ranges;
+-    };
++        return QString::fromLatin1(QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Sha256).toHex());
++    }
+ 
+-    ParsedIPRanges parseIPSubscriptionTexts(const QStringList &texts)
++    ShieldIPRanges parseIPSubscriptionTexts(const QStringList &texts)
+     {
+-        ParsedIPRanges result;
++        ShieldIPRanges result;
+ 
+         for (const QString &text : texts)
+         {
+@@ -147,8 +147,8 @@ namespace
+                     }
+                     else
+                     {
+-                        ShieldFilterSnapshot::IPv6Address arrFirst {};
+-                        ShieldFilterSnapshot::IPv6Address arrLast {};
++                        ShieldIPRanges::IPv6Address arrFirst {};
++                        ShieldIPRanges::IPv6Address arrLast {};
+                         const Q_IPV6ADDR rawFirst = first.toIPv6Address();
+                         const Q_IPV6ADDR rawLast = last.toIPv6Address();
+                         std::memcpy(arrFirst.data(), rawFirst.c, arrFirst.size());
+@@ -162,7 +162,7 @@ namespace
+         if (!result.ipv4Ranges.empty())
+         {
+             std::sort(result.ipv4Ranges.begin(), result.ipv4Ranges.end());
+-            std::vector<ShieldFilterSnapshot::IPv4Range> merged;
++            std::vector<ShieldIPRanges::IPv4Range> merged;
+             merged.reserve(result.ipv4Ranges.size());
+             merged.push_back(result.ipv4Ranges.front());
+             for (size_t i = 1; i < result.ipv4Ranges.size(); ++i)
+@@ -185,7 +185,7 @@ namespace
+         if (!result.ipv6Ranges.empty())
+         {
+             std::sort(result.ipv6Ranges.begin(), result.ipv6Ranges.end());
+-            std::vector<ShieldFilterSnapshot::IPv6Range> merged;
++            std::vector<ShieldIPRanges::IPv6Range> merged;
+             merged.reserve(result.ipv6Ranges.size());
+             merged.push_back(result.ipv6Ranges.front());
+             for (size_t i = 1; i < result.ipv6Ranges.size(); ++i)
+@@ -248,7 +248,11 @@ AntiLeechManager::AntiLeechManager(std::shared_ptr<ShieldSessionState> sessionSt
+     {
+         loadCachedIPSubscriptions();
+         if (interval > 0)
+-            QTimer::singleShot(2s, this, &AntiLeechManager::refreshIPSubscriptions);
++            QTimer::singleShot(2s, this, [this, generation = m_refreshGeneration]
++            {
++                if ((generation == m_refreshGeneration) && (ipUpdateIntervalMinutes() > 0))
++                    refreshIPSubscriptions();
++            });
+     }
+ }
+ 
+@@ -313,15 +317,20 @@ void AntiLeechManager::setIPSubscriptions(const QStringList &urls)
+     ++m_refreshGeneration;
+     ++m_parseGeneration;
+     m_isUpdatingIPSubscriptions = false;
+-    m_ipv4Ranges.clear();
+-    m_ipv6Ranges.clear();
+-    m_loadedIPRuleCount = 0;
+-    m_lastIPUpdateTime = {};
+     m_lastIPUpdateError.clear();
+-    static_cast<void>(Utils::Fs::removeFile(cacheFilePath()));
++    const auto removed = [&cleaned](const QString &url) { return !cleaned.contains(url); };
++    m_ranges.removeIf([&removed](auto it) { return removed(it.key()); });
++    if (m_cachedTexts.removeIf([&removed](auto it) { return removed(it.key()); }))
++        saveIPCache();
++    if (m_ranges.isEmpty())
++        m_lastIPUpdateTime = {};
+     publishSnapshot();
+     restartUpdateTimer();
+-    emit ipSubscriptionsUpdated(0);
++    emit ipSubscriptionsUpdated(m_loadedIPRuleCount);
++
++    // A configuration change may have interrupted initial cache parsing.
++    if (m_ranges.size() != m_cachedTexts.size())
++        parseIPSubscriptionTextsAsync(m_cachedTexts, false);
+ 
+     if (m_ipSubscriptions.isEmpty())
+         return;
+@@ -375,15 +384,13 @@ void AntiLeechManager::refreshIPSubscriptions()
+         return;
+ 
+     const quint64 generation = ++m_refreshGeneration;
+-    ++m_parseGeneration;
+     m_isUpdatingIPSubscriptions = true;
+     m_lastIPUpdateError.clear();
+ 
+     struct BatchState
+     {
+         int pending = 0;
+-        int succeeded = 0;
+-        QStringList texts;
++        QMap<QString, QString> texts;
+         QStringList errors;
+     };
+ 
+@@ -397,7 +404,7 @@ void AntiLeechManager::refreshIPSubscriptions()
+             batch->errors.append(tr("Unsupported URL scheme: %1").arg(rawURL));
+             continue;
+         }
+-        validURLs.append(normalized);
++        validURLs.append(rawURL);
+     }
+ 
+     if (validURLs.isEmpty())
+@@ -414,17 +421,16 @@ void AntiLeechManager::refreshIPSubscriptions()
+ 
+     for (const QString &url : validURLs)
+     {
+-        const Net::DownloadRequest req = Net::DownloadRequest(url).limit(MAX_SUBSCRIPTION_BYTES);
++        const Net::DownloadRequest req = Net::DownloadRequest(normalizeSubscriptionURL(url)).limit(MAX_SUBSCRIPTION_BYTES);
+         Net::DownloadManager::instance()->download(req, useProxy, this
+-            , [this, self, batch, generation](const Net::DownloadResult &result)
++            , [this, self, batch, generation, url](const Net::DownloadResult &result)
+         {
+             if (!self || (generation != m_refreshGeneration))
+                 return;
+ 
+             if (result.status == Net::DownloadStatus::Success)
+             {
+-                ++batch->succeeded;
+-                batch->texts.append(QString::fromUtf8(result.data));
++                batch->texts.insert(url, QString::fromUtf8(result.data));
+             }
+             else
+             {
+@@ -436,16 +442,12 @@ void AntiLeechManager::refreshIPSubscriptions()
+             if (--batch->pending > 0)
+                 return;
+ 
+-            m_isUpdatingIPSubscriptions = false;
+             m_lastIPUpdateError = batch->errors.join(u"; "_s);
+-
+-            if (batch->succeeded > 0)
+-            {
+-                m_lastIPUpdateTime = QDateTime::currentDateTimeUtc();
+-                parseIPSubscriptionTextsAsync(std::move(batch->texts), true, ++m_parseGeneration);
+-            }
++            if (!batch->texts.isEmpty())
++                parseIPSubscriptionTextsAsync(std::move(batch->texts), true);
+             else
+             {
++                m_isUpdatingIPSubscriptions = false;
+                 LogMsg(tr("All Anti-Leech IP subscription downloads failed."), Log::WARNING);
+             }
+         });
+@@ -567,8 +569,10 @@ void AntiLeechManager::publishSnapshot()
+     auto snapshot = std::make_shared<ShieldFilterSnapshot>();
+     snapshot->peerIdRules = compileRules(m_peerIdRules);
+     snapshot->clientNameRules = compileRules(m_clientNameRules);
+-    snapshot->ipv4Ranges = m_ipv4Ranges;
+-    snapshot->ipv6Ranges = m_ipv6Ranges;
++    snapshot->subscriptions = m_ranges.values();
++    m_loadedIPRuleCount = 0;
++    for (const auto &ranges : snapshot->subscriptions)
++        m_loadedIPRuleCount += static_cast<qsizetype>(ranges->ipv4Ranges.size() + ranges->ipv6Ranges.size());
+     m_sessionState->setSnapshot(std::move(snapshot));
+ }
+ 
+@@ -591,35 +595,68 @@ void AntiLeechManager::loadCachedIPSubscriptions()
+     if (!readRes)
+         return;
+ 
+-    parseIPSubscriptionTextsAsync({QString::fromUtf8(readRes.value())}, false, ++m_parseGeneration);
++    const auto doc = QJsonDocument::fromJson(readRes.value());
++    const auto cache = doc.object();
++    for (const QString &url : m_ipSubscriptions)
++    {
++        const auto text = cache.value(cacheKey(url));
++        if (text.isString())
++            m_cachedTexts.insert(url, text.toString());
++    }
++    // Legacy combined caches have no source attribution. Keep them for a single source only.
++    if (doc.isNull() && (m_ipSubscriptions.size() == 1))
++        m_cachedTexts.insert(m_ipSubscriptions.first(), QString::fromUtf8(readRes.value()));
++    if (!m_cachedTexts.isEmpty())
++        parseIPSubscriptionTextsAsync(m_cachedTexts, false);
+ }
+ 
+-void AntiLeechManager::parseIPSubscriptionTextsAsync(QStringList texts, const bool saveCache, const quint64 generation)
++void AntiLeechManager::saveIPCache() const
+ {
++    if (m_cachedTexts.isEmpty())
++    {
++        static_cast<void>(Utils::Fs::removeFile(cacheFilePath()));
++        return;
++    }
++    QJsonObject cache;
++    for (auto it = m_cachedTexts.cbegin(); it != m_cachedTexts.cend(); ++it)
++        cache.insert(cacheKey(it.key()), it.value());
++    const auto result = Utils::IO::saveToFile(cacheFilePath(), QJsonDocument(cache).toJson(QJsonDocument::Compact));
++    if (!result)
++        LogMsg(tr("Failed to save Anti-Leech IP subscription cache: %1").arg(result.error()), Log::WARNING);
++}
++
++void AntiLeechManager::parseIPSubscriptionTextsAsync(QMap<QString, QString> texts, const bool refresh)
++{
++    const quint64 generation = m_parseGeneration;
++    const quint64 batch = m_refreshGeneration;
+     const QPointer<AntiLeechManager> self {this};
+-    m_parsePool.start([this, self, texts = std::move(texts), saveCache, generation]() mutable
++    m_parsePool.start([this, self, texts = std::move(texts), refresh, generation, batch]() mutable
+     {
+-        ParsedIPRanges parsed = parseIPSubscriptionTexts(texts);
+-        const qsizetype ruleCount = static_cast<qsizetype>(parsed.ipv4Ranges.size() + parsed.ipv6Ranges.size());
++        decltype(m_ranges) parsed;
++        for (auto it = texts.cbegin(); it != texts.cend(); ++it)
++            parsed.insert(it.key(), std::make_shared<ShieldIPRanges>(parseIPSubscriptionTexts({it.value()})));
+ 
+         QMetaObject::invokeMethod(this, [this, self, parsed = std::move(parsed), texts = std::move(texts)
+-                , saveCache, ruleCount, generation]() mutable
++                , refresh, generation, batch]() mutable
+         {
+-            if (!self || (generation != m_parseGeneration))
++            if (!self || (generation != m_parseGeneration) || (refresh && (batch != m_refreshGeneration)))
+                 return;
+ 
+-            if (saveCache)
++            // A refresh replaces only successful sources. A late cache load must never overwrite them.
++            for (auto it = parsed.cbegin(); it != parsed.cend(); ++it)
+             {
+-                const auto result = Utils::IO::saveToFile(cacheFilePath(), texts.join(u'\n').toUtf8());
+-                if (!result)
+-                    LogMsg(tr("Failed to save Anti-Leech IP subscription cache: %1").arg(result.error()), Log::WARNING);
++                if (refresh || !m_ranges.contains(it.key()))
++                    m_ranges.insert(it.key(), it.value());
+             }
+-            m_ipv4Ranges = std::move(parsed.ipv4Ranges);
+-            m_ipv6Ranges = std::move(parsed.ipv6Ranges);
+-            m_loadedIPRuleCount = ruleCount;
+             publishSnapshot();
+-            LogMsg(tr("Anti-Leech IP subscriptions updated: %1 IP ranges active.").arg(ruleCount), Log::INFO);
+-            emit ipSubscriptionsUpdated(ruleCount);
++            if (refresh)
++            {
++                m_cachedTexts.insert(texts);
++                m_lastIPUpdateTime = QDateTime::currentDateTimeUtc();
++                m_isUpdatingIPSubscriptions = false;
++                saveIPCache();
++            }
++            emit ipSubscriptionsUpdated(m_loadedIPRuleCount);
+         }, Qt::QueuedConnection);
+     });
+ }
+diff --git a/src/base/bittorrent/antileechmanager.h b/src/base/bittorrent/antileechmanager.h
+index f0c329e..48a52f9 100644
+--- a/src/base/bittorrent/antileechmanager.h
++++ b/src/base/bittorrent/antileechmanager.h
+@@ -89,7 +89,8 @@ namespace BitTorrent
+         void publishSnapshot();
+         void restartUpdateTimer();
+         void loadCachedIPSubscriptions();
+-        void parseIPSubscriptionTextsAsync(QStringList texts, bool saveCache, quint64 generation);
++        void parseIPSubscriptionTextsAsync(QMap<QString, QString> texts, bool refresh);
++        void saveIPCache() const;
+ 
+         std::shared_ptr<ShieldSessionState> m_sessionState;
+ 
+@@ -102,8 +103,8 @@ namespace BitTorrent
+         QList<AntiLeechRule> m_clientNameRules;
+         QStringList m_ipSubscriptions;
+ 
+-        std::vector<ShieldFilterSnapshot::IPv4Range> m_ipv4Ranges;
+-        std::vector<ShieldFilterSnapshot::IPv6Range> m_ipv6Ranges;
++        QMap<QString, QString> m_cachedTexts;
++        QMap<QString, std::shared_ptr<const ShieldIPRanges>> m_ranges;
+ 
+         quint64 m_refreshGeneration = 0;
+         quint64 m_parseGeneration = 0;
+diff --git a/src/base/bittorrent/nativetorrentextension.cpp b/src/base/bittorrent/nativetorrentextension.cpp
+index 511a1d5..fe0fb91 100644
+--- a/src/base/bittorrent/nativetorrentextension.cpp
++++ b/src/base/bittorrent/nativetorrentextension.cpp
+@@ -80,6 +80,11 @@ namespace
+ 
+         bool on_handshake(lt::span<const char> reserved) override
+         {
++            {
++                const auto &pid = m_connection.pid();
++                const std::scoped_lock lock {m_torrentState->peersMutex};
++                m_handshake->peerId = QByteArray(pid.data(), pid.size());
++            }
+             m_receivedHandshake = true;
+             m_handshakeTime = std::chrono::steady_clock::now();
+             m_supportsExtensions = (reserved.size() >= 6) && ((reserved[5] & 0x10) != 0);
+@@ -156,6 +161,7 @@ namespace
+             if (!m_sessionState || !m_torrentState)
+                 return;
+ 
++            const std::scoped_lock lock {m_sessionState->identityMutex};
+             if (m_sessionState->anonymousMode.load(std::memory_order_relaxed))
+                 return;
+ 
+@@ -166,7 +172,7 @@ namespace
+             }
+ 
+             if (m_sessionState->ignorePrivateTorrents.load(std::memory_order_relaxed)
+-                    && m_torrentState->isPrivate.load(std::memory_order_relaxed))
++                    && m_torrentState->isPrivate.load(std::memory_order_relaxed) && handshake.find_key("v"))
+             {
+                 handshake["v"] = std::string("qBittorrent-ShieldEdition/" QBT_VERSION_2 " (PTMode)");
+             }
+@@ -184,6 +190,9 @@ namespace
+             qToBigEndian<quint32>(static_cast<quint32>(payload.size() + 2), header);
+             header[4] = 20;
+             header[5] = static_cast<char>(id);
++            const std::scoped_lock lock {m_sessionState->identityMutex};
++            if (!socialExtAllowed())
++                return false;
+             m_connection.send_buffer(header, sizeof(header));
+             m_connection.send_buffer(payload.data(), static_cast<int>(payload.size()));
+             return true;
+@@ -278,7 +287,7 @@ namespace
+                 else if (address.is_v6())
+                 {
+                     const auto bytes = address.to_v6().to_bytes();
+-                    BitTorrent::ShieldFilterSnapshot::IPv6Address ip {};
++                    BitTorrent::ShieldIPRanges::IPv6Address ip {};
+                     std::copy(bytes.begin(), bytes.end(), ip.begin());
+                     // Treat IPv4-mapped IPv6 addresses like their IPv4 counterpart.
+                     if (address.to_v6().is_v4_mapped())
+diff --git a/src/base/bittorrent/sessionimpl.cpp b/src/base/bittorrent/sessionimpl.cpp
+index 366020f..e418c55 100644
+--- a/src/base/bittorrent/sessionimpl.cpp
++++ b/src/base/bittorrent/sessionimpl.cpp
+@@ -2629,13 +2629,13 @@ Torrent *SessionImpl::findTorrent(const InfoHash &infoHash) const
+ 
+ void SessionImpl::banIP(const QString &ip)
+ {
+-    if (m_bannedIPs.get().contains(ip))
+-        return;
+-
+     lt::error_code ec;
+     const std::optional<Utils::Net::IPRange> ipRange = Utils::Net::parseIPRange(ip);
+     if (!ipRange)
+         return;
++    const QString normalized = Utils::Net::ipRangeToString(*ipRange);
++    if (m_bannedIPs.get().contains(normalized))
++        return;
+     const lt::address firstAddr = lt::make_address(ipRange.value().first.toString().toLatin1().constData(), ec);
+     Q_ASSERT(!ec);
+     if (ec) [[unlikely]]
+@@ -2653,7 +2653,7 @@ void SessionImpl::banIP(const QString &ip)
+     });
+ 
+     QStringList bannedIPs = m_bannedIPs;
+-    bannedIPs << Utils::Net::ipRangeToString(ipRange.value());
++    bannedIPs << normalized;
+     bannedIPs.sort();
+     m_bannedIPs = bannedIPs;
+ }
+@@ -4964,8 +4964,11 @@ void SessionImpl::setAnonymousModeEnabled(const bool enabled)
+ {
+     if (enabled != m_isAnonymousModeEnabled)
+     {
++        {
++            const std::scoped_lock lock {m_shieldSessionState->identityMutex};
++            m_shieldSessionState->anonymousMode.store(enabled, std::memory_order_relaxed);
++        }
+         m_isAnonymousModeEnabled = enabled;
+-        m_shieldSessionState->anonymousMode.store(enabled, std::memory_order_relaxed);
+         configureDeferred();
+         LogMsg(tr("Anonymous mode: %1").arg(isAnonymousModeEnabled() ? tr("ON") : tr("OFF"))
+             , Log::INFO);
+diff --git a/src/base/bittorrent/shieldstate.h b/src/base/bittorrent/shieldstate.h
+index 91f555a..cb026b4 100644
+--- a/src/base/bittorrent/shieldstate.h
++++ b/src/base/bittorrent/shieldstate.h
+@@ -95,14 +95,12 @@ namespace BitTorrent
+         }
+     };
+ 
+-    struct ShieldFilterSnapshot
++    struct ShieldIPRanges
+     {
+         using IPv4Range = std::pair<quint32, quint32>;
+         using IPv6Address = std::array<quint8, 16>;
+         using IPv6Range = std::pair<IPv6Address, IPv6Address>;
+ 
+-        QList<CompiledAntiLeechRule> peerIdRules;
+-        QList<CompiledAntiLeechRule> clientNameRules;
+         std::vector<IPv4Range> ipv4Ranges;
+         std::vector<IPv6Range> ipv6Ranges;
+ 
+@@ -133,6 +131,25 @@ namespace BitTorrent
+             const auto &range = *std::prev(it);
+             return (ip >= range.first) && (ip <= range.second);
+         }
++    };
++
++    struct ShieldFilterSnapshot
++    {
++        QList<CompiledAntiLeechRule> peerIdRules;
++        QList<CompiledAntiLeechRule> clientNameRules;
++        QList<std::shared_ptr<const ShieldIPRanges>> subscriptions;
++
++        bool matchesIPv4(const quint32 ip) const
++        {
++            return std::any_of(subscriptions.cbegin(), subscriptions.cend()
++                , [ip](const auto &ranges) { return ranges->matchesIPv4(ip); });
++        }
++
++        bool matchesIPv6(const ShieldIPRanges::IPv6Address &ip) const
++        {
++            return std::any_of(subscriptions.cbegin(), subscriptions.cend()
++                , [&ip](const auto &ranges) { return ranges->matchesIPv6(ip); });
++        }
+ 
+         bool matchesPeerId(const QStringView peerId) const
+         {
+@@ -151,6 +168,7 @@ namespace BitTorrent
+     {
+         struct PeerHandshake
+         {
++            QByteArray peerId;
+             QByteArray clientName;
+             QJsonObject socialExtInfo;
+         };
+@@ -161,24 +179,20 @@ namespace BitTorrent
+         mutable std::mutex peersMutex;
+         std::map<std::string, std::shared_ptr<PeerHandshake>> activePeers;
+ 
+-        QByteArray rawClientName(const std::string &endpoint) const
+-        {
+-            const std::scoped_lock lock {peersMutex};
+-            const auto it = activePeers.find(endpoint);
+-            return (it != activePeers.end()) ? it->second->clientName : QByteArray {};
+-        }
+-
+-        QJsonObject socialExtInfo(const std::string &endpoint) const
++        PeerHandshake handshakeFor(const std::string &endpoint, const QByteArray &peerId) const
+         {
+             const std::scoped_lock lock {peersMutex};
+             const auto it = activePeers.find(endpoint);
+-            return (it != activePeers.end()) ? it->second->socialExtInfo : QJsonObject {};
++            if ((it == activePeers.end()) || (it->second->peerId != peerId))
++                return {};
++            return *it->second;
+         }
+     };
+ 
+     struct ShieldSessionState
+     {
+         std::atomic<bool> ignorePrivateTorrents {true};
++        std::mutex identityMutex; // Serialize anonymous-mode changes with identity messages.
+         std::atomic<bool> anonymousMode {false};
+         std::atomic<bool> banUnknownPeers {false};
+         std::atomic<bool> shadowBanEnabled {false};
+diff --git a/src/base/bittorrent/torrentimpl.cpp b/src/base/bittorrent/torrentimpl.cpp
+index 1eb9f3d..2b5827d 100644
+--- a/src/base/bittorrent/torrentimpl.cpp
++++ b/src/base/bittorrent/torrentimpl.cpp
+@@ -2948,8 +2948,10 @@ QFuture<QList<PeerInfo>> TorrentImpl::fetchPeerInfo() const
+                 const auto &endpoint = peer.ip;
+ #endif
+                 const auto key = endpoint.address().to_string() + ":" + std::to_string(endpoint.port());
+-                peers.append(PeerInfo(peer, allPieces, shieldState ? shieldState->rawClientName(key) : QByteArray {}
+-                    , shieldState ? shieldState->socialExtInfo(key) : QJsonObject {}));
++                const auto handshake = shieldState
++                    ? shieldState->handshakeFor(key, QByteArray::fromRawData(peer.pid.data(), peer.pid.size()))
++                    : ShieldTorrentState::PeerHandshake {};
++                peers.append(PeerInfo(peer, allPieces, handshake.clientName, handshake.socialExtInfo));
+             }
+             return peers;
+         }
