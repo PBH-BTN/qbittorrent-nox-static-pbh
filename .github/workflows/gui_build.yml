@@ -79,6 +79,7 @@ jobs:
         with:
           name: gui_source_${{ matrix.version }}
           path: .work/gui_source_*.tar.gz*
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 3
 
@@ -142,4 +143,5 @@ jobs:
         with:
           name: gui_SHA256SUMS
           path: packages/gui_SHA256SUMS
+          include-hidden-files: true
           if-no-files-found: error

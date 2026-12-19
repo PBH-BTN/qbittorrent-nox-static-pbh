@@ -51,4 +51,5 @@ jobs:
         with:
           name: ${{ env.PACKAGE }}
           path: .work/packages/*
+          include-hidden-files: true
           if-no-files-found: error
