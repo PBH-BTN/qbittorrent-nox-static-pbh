@@ -19,8 +19,9 @@ def run(*args, cwd=WORK):
 
 
 def download(url, path, digest):
+	path = WORK / path
 	run("curl", "-fL", "--retry", "4", "-o", path, url)
-	with Path(path).open("rb") as stream:
+	with path.open("rb") as stream:
 		if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
 			raise ValueError(f"SHA256 mismatch for {path}")
 
