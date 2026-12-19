@@ -38,14 +38,22 @@ jobs:
         with:
           name: gui_source_${{ env.VERSION }}
           path: .work
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: inputs.use_cache
         with:
           path: .work/deps
           key: gui_${{ fromJSON(inputs.job).runner }}_${{ env.LT }}_${{ hashFiles('gui_dependencies.json', 'scripts/gui_build.py', '.github/workflows/gui_linux.yml') }}
-      - name: Compile GUI and package
+      - name: Compile GUI
         run: |
           python3 scripts/gui_build.py "$VERSION" "$LT" "$ARCH"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.use_cache && steps.dependencies.outputs.cache-hit != 'true'
+        with:
+          path: .work/deps
+          key: ${{ steps.dependencies.outputs.cache-primary-key }}
+      - name: Package and smoke-test GUI
+        run: |
           bash packaging/gui/gui_linux.bash "$PACKAGE" "$VERSION"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

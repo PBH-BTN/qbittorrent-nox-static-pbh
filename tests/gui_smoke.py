@@ -1,5 +1,8 @@
 """Launch a packaged GUI in an isolated profile and test its embedded WebUI."""
+from base64 import b64encode
+import hashlib
 import json
+import secrets
 import socket
 import subprocess
 import sys
@@ -26,7 +29,12 @@ with tempfile.TemporaryDirectory() as tmp:
 	ext = "conf" if sys.platform.startswith("linux") else "ini"
 	config = Path(tmp) / "qBittorrent/config" / ("qBittorrent." + ext)
 	config.parent.mkdir(parents=True)
-	config.write_text(r"""[WebUI]
+	# GUI builds require a stored password even with loopback authentication disabled.
+	salt = secrets.token_bytes(16)
+	digest = hashlib.pbkdf2_hmac("sha512", secrets.token_bytes(32), salt, 100000)
+	password = b64encode(salt).decode() + ":" + b64encode(digest).decode()
+	config.write_text(rf"""[WebUI]
+Password_PBKDF2="@ByteArray({password})"
 Enabled=true
 Address=127.0.0.1
 LocalHostAuth=false

@@ -43,15 +43,23 @@ jobs:
           archives: qtbase qtdeclarative qttools qtsvg qttranslations
           modules: qtimageformats
           cache: ${{ inputs.use_cache }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: inputs.use_cache
         with:
           path: .work/deps
           key: gui_${{ fromJSON(inputs.job).runner }}_${{ env.LT }}_${{ hashFiles('gui_dependencies.json', 'scripts/gui_build.py', '.github/workflows/gui_windows.yml') }}
-      - name: Compile GUI and package
+      - name: Compile GUI
         run: |
           python scripts/gui_build.py "$env:VERSION" "$env:LT" "$env:ARCH"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.use_cache && steps.dependencies.outputs.cache-hit != 'true'
+        with:
+          path: .work/deps
+          key: ${{ steps.dependencies.outputs.cache-primary-key }}
+      - name: Package and smoke-test GUI
+        run: |
           ./packaging/gui/gui_windows.ps1 "$env:PACKAGE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
