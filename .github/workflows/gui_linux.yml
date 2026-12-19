@@ -29,7 +29,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             git ca-certificates curl cmake ninja-build g++ pkg-config libboost-dev libssl-dev zlib1g-dev \
             qt6-base-dev qt6-base-private-dev qt6-tools-dev qt6-tools-dev-tools qt6-svg-dev \
-            qt6-translations-l10n libqt6sql6-sqlite qt6-image-formats-plugins xvfb xauth python3 \
+            qt6-translations-l10n libqt6sql6-sqlite qt6-image-formats-plugins qt6-svg-plugins xvfb xauth python3 \
             file squashfs-tools libxcb-cursor0 dpkg-dev zstd
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

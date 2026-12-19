@@ -17,7 +17,7 @@ Maintainer: ShieldEdition <shield@localhost>
 Section: net
 Priority: optional
 Conflicts: qbittorrent
-Depends: ${depends#shlibs:Depends=}, qt6-qpa-plugins, libqt6sql6-sqlite, libqt6svg6, libxcb-cursor0
+Depends: ${depends#shlibs:Depends=}, qt6-qpa-plugins, libqt6sql6-sqlite, qt6-svg-plugins, libxcb-cursor0
 Description: qBittorrent ShieldEdition desktop client
 EOF
 dpkg-deb --root-owner-group --build deb "packages/$name.deb" || exit 1
