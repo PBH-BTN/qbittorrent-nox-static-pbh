@@ -20,7 +20,7 @@ def run(*args, cwd=WORK):
 
 def download(url, path, digest):
 	run("curl", "-fL", "--retry", "4", "-o", path, url)
-	with path.open("rb") as stream:
+	with Path(path).open("rb") as stream:
 		if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
 			raise ValueError(f"SHA256 mismatch for {path}")
 
@@ -48,8 +48,11 @@ def dependencies():
 			download(f"https://archives.boost.io/release/{version}/source/{name}.tar.gz",
 				"boost.tar.gz", boost["sha256"])
 			run("tar", "-xf", "boost.tar.gz", "-C", DEPS)
-			run("cmd", "/c", "bootstrap.bat", cwd=path) if SYSTEM == "Windows" else run("./bootstrap.sh", cwd=path)
-			run("./b2.exe" if SYSTEM == "Windows" else "./b2", "stage", "--stagedir=.", "--with-headers", cwd=path)
+			if SYSTEM == "Windows":
+				run("cmd", "/c", "bootstrap.bat", cwd=path)
+			else:
+				run("./bootstrap.sh", cwd=path)
+			run(path / ("b2.exe" if SYSTEM == "Windows" else "b2"), "stage", "--stagedir=.", "--with-headers", cwd=path)
 		flags.append(f"-DBoost_DIR={(path / 'lib/cmake' / ('Boost-' + version)).as_posix()}")
 	if SYSTEM == "Windows":
 		vcpkg = DEPS / "vcpkg"
@@ -76,6 +79,10 @@ def build(version, series, arch):
 			raise ValueError("Source checksum mismatch")
 	run("tar", "-xzf", archive)
 	DEPS.mkdir(exist_ok=True)
+	if SYSTEM == "Linux":
+		runtime = "runtime-" + ("aarch64" if arch == "arm64" else arch)
+		download("https://github.com/AppImage/type2-runtime/releases/download/continuous/" + runtime,
+			"runtime", LOCK["runtime"][arch])
 	flags = dependencies()
 	prefix = DEPS / ("lt-" + series)
 	if not prefix.exists():
@@ -89,10 +96,6 @@ def build(version, series, arch):
 	configure("source", "build", *flags, f"-DCMAKE_PREFIX_PATH={prefix.as_posix()}",
 		"-DGUI=ON", "-DWEBUI=ON", "-DPLUGINS=ON", "-DTESTING=OFF")
 	(WORK / "packages").mkdir(exist_ok=True)
-	if SYSTEM == "Linux":
-		runtime = "runtime-" + ("aarch64" if arch == "arm64" else arch)
-		download("https://github.com/AppImage/type2-runtime/releases/download/continuous/" + runtime,
-			"runtime", LOCK["runtime"][arch])
 
 
 if __name__ == "__main__":

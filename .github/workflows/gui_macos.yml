@@ -32,7 +32,10 @@ jobs:
         with:
           name: gui_source_${{ env.VERSION }}
           path: .work
-      - run: brew install openssl@3 ninja
+      - name: Check native tools
+        run: |
+          command -v ninja
+          test -f "$(brew --prefix openssl@3)/include/openssl/ssl.h"
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ inputs.qt }}
