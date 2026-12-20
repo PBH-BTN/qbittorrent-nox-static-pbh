@@ -55,7 +55,8 @@ while (($#)); do
 done
 [[ $cpuset == 2,4 ]] || fail "CPUSET not forwarded"
 [[ ${mounts[/workspace]:-} == "$project" ]] || fail "workspace mount changed"
-[[ $readonly_count -eq 3 ]] || fail "expected exactly three read-only binds"
+[[ $readonly_count -eq 4 ]] || fail "expected exactly four read-only binds"
+[[ ${readonly_mounts[/run/shield-binfmt]:-} == /proc/sys/fs/binfmt_misc ]] || fail "missing read-only binfmt mount"
 snapshot=""
 for target in /workspace/qbt-nox-static.bash /workspace/scripts/build-static.bash /workspace/patches; do
 	path="${mounts["$target"]:-}"

@@ -135,7 +135,7 @@ if [[ ${RUN_DOCKER:-0} == 1 ]]; then
 		-v "$work/config:/config" -v "$work/docker-downloads:/downloads" \
 		qbittorrent-shield:lt2-1.0.0-1-x86_64
 	run docker exec "$container" sh -c 'for n in 1 2 3 4 5; do test -s /config/identity && exit 0; sleep 1; done; exit 1'
-	run docker exec "$container" wget -qO- http://127.0.0.1:8080/
+	run docker exec "$container" sh -c 'for n in 1 2 3 4 5; do wget -T 2 -qO- http://127.0.0.1:8080/ && exit 0; sleep 1; done; exit 1'
 	run docker exec "$container" grep -Fx 'uid=1234 gid=2345' /config/identity
 	run docker exec "$container" sh -c 'test "$(awk "/^Uid:/{print \$2}" /proc/1/status)" = 1234'
 	run docker stop -t 10 "$container"

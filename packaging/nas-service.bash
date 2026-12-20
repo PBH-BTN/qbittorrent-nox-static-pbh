@@ -19,7 +19,7 @@ running() {
 	[[ $pid =~ ^[0-9]+$ ]] || return 1
 	expected="$(readlink -f "$target/bin/qbittorrent-nox")" || return 1
 	actual="$(readlink -f "/proc/$pid/exe")" || return 1
-	[[ $actual == "$expected" ]] && kill -0 "$pid" 2> /dev/null
+	[[ $actual == "$expected" || $actual == "$expected (deleted)" ]] && kill -0 "$pid" 2> /dev/null
 }
 
 start_error() {

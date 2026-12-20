@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Mon, 21 Dec 2026 05:13:04 +0800
+Subject: [PATCH] Shield: Enforce the subscription cache read limit on writes
+
+---
+ src/base/bittorrent/antileechmanager.cpp | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/base/bittorrent/antileechmanager.cpp b/src/base/bittorrent/antileechmanager.cpp
+index b8bf77f..cfaac5b 100644
+--- a/src/base/bittorrent/antileechmanager.cpp
++++ b/src/base/bittorrent/antileechmanager.cpp
+@@ -60,6 +60,7 @@ namespace
+ {
+     const Path CACHE_FILE_NAME {u"anti_leech_ip_subscriptions.cache"_s};
+     constexpr qint64 MAX_SUBSCRIPTION_BYTES = 32 * 1024 * 1024;
++    constexpr qint64 MAX_CACHE_BYTES = MAX_SUBSCRIPTION_BYTES * 8;
+     constexpr int MAX_INTERVAL_MINUTES = 7 * 24 * 60;
+ 
+     Path cacheFilePath()
+@@ -591,7 +592,7 @@ void AntiLeechManager::restartUpdateTimer()
+ void AntiLeechManager::loadCachedIPSubscriptions()
+ {
+     const Path path = cacheFilePath();
+-    const auto readRes = Utils::IO::readFile(path, MAX_SUBSCRIPTION_BYTES * 8);
++    const auto readRes = Utils::IO::readFile(path, MAX_CACHE_BYTES);
+     if (!readRes)
+         return;
+ 
+@@ -620,7 +621,13 @@ void AntiLeechManager::saveIPCache() const
+     QJsonObject cache;
+     for (auto it = m_cachedTexts.cbegin(); it != m_cachedTexts.cend(); ++it)
+         cache.insert(cacheKey(it.key()), it.value());
+-    const auto result = Utils::IO::saveToFile(cacheFilePath(), QJsonDocument(cache).toJson(QJsonDocument::Compact));
++    const QByteArray data = QJsonDocument(cache).toJson(QJsonDocument::Compact);
++    if (data.size() > MAX_CACHE_BYTES)
++    {
++        LogMsg(tr("Anti-Leech IP subscription cache exceeds the size limit. Keeping the previous cache."), Log::WARNING);
++        return;
++    }
++    const auto result = Utils::IO::saveToFile(cacheFilePath(), data);
+     if (!result)
+         LogMsg(tr("Failed to save Anti-Leech IP subscription cache: %1").arg(result.error()), Log::WARNING);
+ }

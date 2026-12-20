@@ -346,7 +346,7 @@ cmd_rebuild() {
 		cp -a "$out_dir/." "$tmp_dir/new/" || return 1
 		rm -f "$tmp_dir/new/"*.patch || return 1
 	fi
-	if ! git -C "$wt" format-patch --no-cover-letter --no-signature --zero-commit -N -o "$tmp_dir/new" "${base_tag}..${head}" > /dev/null; then
+	if ! git -C "$wt" format-patch --suffix=.patch --src-prefix=a/ --dst-prefix=b/ --no-cover-letter --no-signature --zero-commit -N -o "$tmp_dir/new" "${base_tag}..${head}" > /dev/null; then
 		rm -rf "$tmp_dir"
 		msg_err "git format-patch failed."
 		return 1

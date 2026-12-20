@@ -53,7 +53,7 @@ main() {
 			;;
 	esac
 
-	if [[ "$inside" == no ]]; then
+	if [[ $inside == no ]]; then
 		if [[ -f "${repo_dir}/.qbt_env" ]]; then
 			printf '%s\n' 'Move .qbt_env aside before using the reproducible container entrypoint; use shield.bash build for custom settings.' >&2
 			return 1
@@ -70,6 +70,7 @@ main() {
 		cp -R -- "${repo_dir}/patches" "${snapshot}/patches" || return 1
 		printf 'Frozen build inputs: %s\n' "$snapshot"
 		docker run --rm "${docker_limits[@]}" \
+			-v /proc/sys/fs/binfmt_misc:/run/shield-binfmt:ro \
 			-v "${repo_dir}:/workspace" -w /workspace \
 			-v "${snapshot}/qbt-nox-static.bash:/workspace/qbt-nox-static.bash:ro" \
 			-v "${snapshot}/build-static.bash:/workspace/scripts/build-static.bash:ro" \
@@ -80,12 +81,28 @@ main() {
 		return $?
 	fi
 
+	local emulator="$arch" host
+	host="$(uname -m)" || return 1
+	case "$arch" in
+		x86) emulator=i386 ;;
+		armhf | armv7) emulator=arm ;;
+		powerpc) emulator=ppc ;;
+		ppc64el) emulator=ppc64le ;;
+	esac
+	if [[ $host != "$emulator" && "$host/$arch" != x86_64/x86 ]]; then
+		local handler="/run/shield-binfmt/qemu-$emulator"
+		if ! grep -qx enabled /run/shield-binfmt/status 2> /dev/null \
+			|| ! grep -qx enabled "$handler" 2> /dev/null || ! grep -q '^flags: .*F' "$handler"; then
+			printf 'Cross-build for %s requires qemu-%s registered with binfmt_misc (F flag) on the Docker host. See SHIELD.md.\n' "$arch" "$emulator" >&2
+			return 1
+		fi
+	fi
 	cd -- "$repo_dir" || return 1
 	export qbt_build_dir=".work/static/${version}-lt${libtorrent}-${arch}"
 	export qbt_qbittorrent_tag="release-${version}"
 	export qbt_libtorrent_version="$libtorrent"
 	local libtorrent_tag=v2.0.16
-	[[ "$libtorrent" == 1.2 ]] && libtorrent_tag=v1.2.20
+	[[ $libtorrent == 1.2 ]] && libtorrent_tag=v1.2.20
 	export qbt_libtorrent_tag="$libtorrent_tag"
 	export qbt_build_tool=cmake
 	export qbt_qt_version=6

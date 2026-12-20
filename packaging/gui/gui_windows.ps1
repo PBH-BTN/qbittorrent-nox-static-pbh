@@ -36,4 +36,9 @@ try {
 	python ../tests/gui_smoke.py installed/qbittorrent.exe
 } finally {
 	Start-Process installed/Uninstall.exe -ArgumentList '/S' -Wait
+	$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'qBittorrent-ShieldEdition.lnk'
+	$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\qBittorrent-ShieldEdition'
+	if ((Test-Path installed) -or (Test-Path $shortcut) -or (Test-Path $key)) {
+		throw "Uninstall left installed files, shortcut or registry entry"
+	}
 }

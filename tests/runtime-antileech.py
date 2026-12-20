@@ -439,6 +439,18 @@ class Runtime:
         restored.close()
 
     def cleanup(self):
+        try:
+            self.collect_diagnostics()
+        finally:
+            try:
+                result = subprocess.run(["docker", "stop", "--time", "5", self.name],
+                                        capture_output=True)
+                print("CLEANUP docker stop exit", result.returncode, flush=True)
+            finally:
+                self.http.shutdown()
+                self.http.server_close()
+
+    def collect_diagnostics(self):
         (self.work / "wire.json").write_text(json.dumps([
             {"torrent": peer.torrent, "sent_handshake_hex": peer.sent_handshake.hex(),
              "received_handshake_hex": peer.handshake.hex() if peer.handshake else None,
@@ -455,11 +467,6 @@ class Runtime:
             pass
         logs = subprocess.run(["docker", "logs", self.name], capture_output=True)
         (self.work / "qbittorrent.log").write_bytes(logs.stdout + logs.stderr)
-        result = subprocess.run(["docker", "stop", "--time", "5", self.name],
-                                capture_output=True)
-        print("CLEANUP docker stop exit", result.returncode, flush=True)
-        self.http.shutdown()
-        self.http.server_close()
 
 
 if __name__ == "__main__":

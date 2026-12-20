@@ -113,6 +113,8 @@ reject shield rebuild 5.3.1 --target ../../escape
 reject rebuild_from_source "${visible}/src/nested" --target ../../escape
 reject rebuild_from_source "$visible" 5.3.0
 run git -C "$wt" config format.coverLetter true
+run git -C "$wt" config format.suffix .diff
+run git -C "$wt" config diff.noprefix true
 run git -C "$wt" commit --allow-empty -qm empty
 reject shield rebuild 5.3.1
 run git -C "$wt" reset --soft HEAD^
@@ -234,6 +236,31 @@ for build in qbt-nox-static.bash qbittorrent-nox-static.sh; do
 	reject _apply_shield_patches
 	reject _has_shield_patches
 	reject _prepare_shield_patches
+	script_parent_path="$fixture/no-local"
+	_git_git() {
+		if [[ $1 == clone ]]; then
+			[[ $5 != */failed ]] || return 1
+			git clone -q "$fixture/remote" "$6"
+		else
+			git "$@"
+		fi
+	}
+	run git init -q "$fixture/remote"
+	run mkdir -p "$fixture/remote/patches/shield/common"
+	run cp "$fixture/middle.patch" "$fixture/remote/patches/shield/common/test.patch"
+	run git -C "$fixture/remote" add .
+	run git -C "$fixture/remote" -c user.name=Fixture -c user.email=fixture@localhost commit --allow-empty -qm remote
+	qbt_patches_url="fixture/ok fixture/failed"
+	reject _prepare_shield_patches
+	reject _has_shield_patches
+	qbt_patches_url="fixture/ok"
+	run _prepare_shield_patches
+	run _has_shield_patches
+	app_version[qbittorrent]=5.3.0
+	reject _has_shield_patches
+	run _prepare_shield_patches
+	# shellcheck disable=SC2034
+	app_version[qbittorrent]=5.3.1
 	script_parent_path="$project"
 	# shellcheck disable=SC2034
 	qbt_patches_url=""
