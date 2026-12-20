@@ -1,7 +1,5 @@
 name: GUI build and packages
 on:
-  push:
-    branches: [codex/gui-packaging]
   pull_request:
     paths:
       - ".github/workflows/gui_*"
@@ -35,7 +33,7 @@ permissions:
   contents: read
 
 env:
-  VERSION: ${{ inputs.version || (github.event_name == 'push' && '5.3.1') || 'all' }}
+  VERSION: ${{ inputs.version || 'all' }}
   PLATFORM: ${{ inputs.platform || 'all' }}
   ARCH: ${{ inputs.arch || 'all' }}
   LT: ${{ inputs.libtorrent || 'all' }}
@@ -89,7 +87,7 @@ jobs:
     uses: ./.github/workflows/gui_linux.yml
     with:
       job: ${{ toJSON(matrix) }}
-      use_cache: ${{ github.event_name == 'push' || inputs.use_cache }}
+      use_cache: ${{ inputs.use_cache }}
 
   windows:
     needs: [check, source]
@@ -101,7 +99,7 @@ jobs:
     uses: ./.github/workflows/gui_windows.yml
     with:
       job: ${{ toJSON(matrix) }}
-      use_cache: ${{ github.event_name == 'push' || inputs.use_cache }}
+      use_cache: ${{ inputs.use_cache }}
       qt: ${{ needs.check.outputs.qt }}
 
   macos:
@@ -114,7 +112,7 @@ jobs:
     uses: ./.github/workflows/gui_macos.yml
     with:
       job: ${{ toJSON(matrix) }}
-      use_cache: ${{ github.event_name == 'push' || inputs.use_cache }}
+      use_cache: ${{ inputs.use_cache }}
       qt: ${{ needs.check.outputs.qt }}
 
   checksums:
