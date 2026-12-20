@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Sun, 20 Dec 2026 06:37:21 +0800
+Subject: [PATCH] Shield: Expose AutoSTUN settings, status and refresh API
+
+---
+ src/webui/CMakeLists.txt           |  2 ++
+ src/webui/api/appcontroller.cpp    | 22 ++++++++++++++++++++++
+ src/webui/api/shieldcontroller.cpp | 22 ++++++++++++++++++++++
+ src/webui/api/shieldcontroller.h   | 15 +++++++++++++++
+ src/webui/webapplication.cpp       |  2 ++
+ src/webui/webapplication.h         |  1 +
+ 6 files changed, 64 insertions(+)
+ create mode 100644 src/webui/api/shieldcontroller.cpp
+ create mode 100644 src/webui/api/shieldcontroller.h
+
+diff --git a/src/webui/CMakeLists.txt b/src/webui/CMakeLists.txt
+index 228f576..e5104d5 100644
+--- a/src/webui/CMakeLists.txt
++++ b/src/webui/CMakeLists.txt
+@@ -26,6 +26,8 @@ add_library(qbt_webui STATIC
+     api/apicontroller.cpp
+     api/apierror.cpp
+     api/appcontroller.cpp
++    api/shieldcontroller.h
++    api/shieldcontroller.cpp
+     api/authcontroller.cpp
+     api/clientdatacontroller.cpp
+     api/logcontroller.cpp
+diff --git a/src/webui/api/appcontroller.cpp b/src/webui/api/appcontroller.cpp
+index cf5632a..fee4bd8 100644
+--- a/src/webui/api/appcontroller.cpp
++++ b/src/webui/api/appcontroller.cpp
+@@ -56,6 +56,7 @@
+ #include "base/net/proxyconfigurationmanager.h"
+ #include "base/net/smtpencryptiontype.h"
+ #include "base/path.h"
++#include "base/bittorrent/autostun.h"
+ #include "base/preferences.h"
+ #include "base/rss/rss_autodownloader.h"
+ #include "base/rss/rss_session.h"
+@@ -288,6 +289,10 @@ void AppController::preferencesAction()
+     data[u"banned_IPs"_s] = session->bannedIPs().join(u'\n');
+ 
+     // Anti-Leech
++    const auto stunConfig = AutoStun::config();
++    for (auto it = stunConfig.begin(); it != stunConfig.end(); ++it)
++        data[u"shield_autostun_"_s + it.key()] = it.value();
++    data[u"shield_autostun_defaults"_s] = AutoStun::defaults();
+     data[u"shield_ignore_private_torrents"_s] = session->isAntiLeechIgnorePrivateTorrents();
+     data[u"shield_peer_id_rules"_s] = session->antiLeechPeerIdRules();
+     data[u"shield_client_name_rules"_s] = session->antiLeechClientNameRules();
+@@ -626,6 +631,17 @@ void AppController::setPreferencesAction()
+         }
+     }
+ 
++    const auto previousStun = AutoStun::config();
++    auto stunConfig = previousStun;
++    for (const auto &key : previousStun.keys())
++    {
++        const QString name = u"shield_autostun_"_s + key;
++        if (shieldPreferences.contains(name))
++            stunConfig[key] = shieldPreferences[name];
++    }
++    if (!AutoStun::validate(stunConfig))
++        throw APIError(APIErrorType::BadParams, tr("Invalid AutoSTUN settings."));
++
+     QVariantHash::ConstIterator it;
+     const auto hasKey = [&it, &m](const QString &key) -> bool
+     {
+@@ -1368,6 +1384,12 @@ void AppController::setPreferencesAction()
+     if (hasKey(u"webtorrent_stun_server"_s))
+         session->setWebTorrentSTUNServer(it.value().toString());
+ 
++    if (previousStun != stunConfig)
++    {
++        AutoStun::save(stunConfig);
++        session->refreshAutoStun();
++    }
++
+     // Save preferences
+     pref->apply();
+ 
+diff --git a/src/webui/api/shieldcontroller.cpp b/src/webui/api/shieldcontroller.cpp
+new file mode 100644
+index 0000000..4d39c7c
+--- /dev/null
++++ b/src/webui/api/shieldcontroller.cpp
+@@ -0,0 +1,22 @@
++#include "shieldcontroller.h"
++
++#include <QElapsedTimer>
++
++#include "base/bittorrent/autostun.h"
++#include "base/bittorrent/session.h"
++#include "apierror.h"
++
++void ShieldController::autoStunStatusAction()
++{
++    setResult(AutoStun::status());
++}
++
++void ShieldController::autoStunRefreshAction()
++{
++    static QElapsedTimer last;
++    if (last.isValid() && (last.elapsed() < 5000))
++        throw APIError(APIErrorType::BadParams, tr("Please wait before probing again."));
++    last.start();
++    BitTorrent::Session::instance()->refreshAutoStun();
++    setResult(QString());
++}
+diff --git a/src/webui/api/shieldcontroller.h b/src/webui/api/shieldcontroller.h
+new file mode 100644
+index 0000000..37cd102
+--- /dev/null
++++ b/src/webui/api/shieldcontroller.h
+@@ -0,0 +1,15 @@
++#pragma once
++
++#include "apicontroller.h"
++
++class ShieldController final : public APIController
++{
++    Q_OBJECT
++
++public:
++    using APIController::APIController;
++
++private slots:
++    void autoStunStatusAction();
++    void autoStunRefreshAction();
++};
+diff --git a/src/webui/webapplication.cpp b/src/webui/webapplication.cpp
+index 9eaabcf..10f3a53 100644
+--- a/src/webui/webapplication.cpp
++++ b/src/webui/webapplication.cpp
+@@ -60,6 +60,7 @@
+ #include "base/utils/string.h"
+ #include "api/apierror.h"
+ #include "api/appcontroller.h"
++#include "api/shieldcontroller.h"
+ #include "api/authcontroller.h"
+ #include "api/clientdatacontroller.h"
+ #include "api/logcontroller.h"
+@@ -916,6 +917,7 @@ void WebApplication::sessionStartImpl(const QString &sessionId, const WebSession
+     if (sessionType == WebSessionType::CookieBased)
+         m_cookieBasedSessionStateChange = SessionStateChange::Start;
+ 
++    m_currentSession->registerAPIController(u"shield"_s, [app = app(), parent = m_currentSession] { return new ShieldController(app, parent); });
+     m_currentSession->registerAPIController(u"app"_s, [app = app(), parent = m_currentSession] { return new AppController(app, parent); });
+     m_currentSession->registerAPIController(u"socialext"_s, [this, app = app(), parent = m_currentSession]
+     {
+diff --git a/src/webui/webapplication.h b/src/webui/webapplication.h
+index 8c99a1f..2793ab6 100644
+--- a/src/webui/webapplication.h
++++ b/src/webui/webapplication.h
+@@ -159,6 +159,7 @@ private:
+         {{u"app"_s, u"rotateAPIKey"_s}, Http::HEADER_REQUEST_METHOD_POST},
+         {{u"app"_s, u"sendTestEmail"_s}, Http::HEADER_REQUEST_METHOD_POST},
+         {{u"app"_s, u"setCookies"_s}, Http::HEADER_REQUEST_METHOD_POST},
++        {{u"shield"_s, u"autoStunRefresh"_s}, Http::HEADER_REQUEST_METHOD_POST},
+         {{u"app"_s, u"setPreferences"_s}, Http::HEADER_REQUEST_METHOD_POST},
+         {{u"app"_s, u"shutdown"_s}, Http::HEADER_REQUEST_METHOD_POST},
+         {{u"auth"_s, u"login"_s}, Http::HEADER_REQUEST_METHOD_POST},

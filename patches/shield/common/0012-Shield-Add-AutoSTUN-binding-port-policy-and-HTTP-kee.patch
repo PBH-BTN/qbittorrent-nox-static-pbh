@@ -1,0 +1,675 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Sun, 20 Dec 2026 06:37:21 +0800
+Subject: [PATCH] Shield: Add AutoSTUN binding, port policy and HTTP keepalive
+
+---
+ src/base/CMakeLists.txt                  |   5 +
+ src/base/bittorrent/autostun.cpp         | 109 +++++++++
+ src/base/bittorrent/autostun.h           |  13 +
+ src/base/bittorrent/autostunchannel.h    | 292 +++++++++++++++++++++++
+ src/base/bittorrent/autostunsettings.cpp |  67 ++++++
+ src/base/bittorrent/session.h            |   1 +
+ src/base/bittorrent/sessionimpl.cpp      |  22 ++
+ src/base/bittorrent/sessionimpl.h        |   1 +
+ src/base/bittorrent/stunmessage.h        |  62 +++++
+ 9 files changed, 572 insertions(+)
+ create mode 100644 src/base/bittorrent/autostun.cpp
+ create mode 100644 src/base/bittorrent/autostun.h
+ create mode 100644 src/base/bittorrent/autostunchannel.h
+ create mode 100644 src/base/bittorrent/autostunsettings.cpp
+ create mode 100644 src/base/bittorrent/stunmessage.h
+
+diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
+index 0d67670..5197a6d 100644
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -162,6 +162,11 @@ add_library(qbt_base STATIC
+     bittorrent/peerinfo.cpp
+     bittorrent/portforwarderimpl.cpp
+     bittorrent/resumedatastorage.cpp
++    bittorrent/autostun.h
++    bittorrent/autostun.cpp
++    bittorrent/autostunchannel.h
++    bittorrent/autostunsettings.cpp
++    bittorrent/stunmessage.h
+     bittorrent/sessionimpl.cpp
+     bittorrent/speedmonitor.cpp
+     bittorrent/sslparameters.cpp
+diff --git a/src/base/bittorrent/autostun.cpp b/src/base/bittorrent/autostun.cpp
+new file mode 100644
+index 0000000..4318735
+--- /dev/null
++++ b/src/base/bittorrent/autostun.cpp
+@@ -0,0 +1,109 @@
++#include "autostun.h"
++
++#include <libtorrent/session.hpp>
++#include <mutex>
++
++#include "sessionimpl.h"
++#ifdef TORRENT_HAS_AUTOSTUN
++#include "autostunchannel.h"
++#endif
++
++using namespace Qt::StringLiterals;
++
++namespace
++{
++    using namespace AutoStun;
++
++    std::mutex stateLock;
++    QJsonObject listeners;
++    bool changed = false;
++
++#ifdef TORRENT_HAS_AUTOSTUN
++    class Listener final : public libtorrent::autostun_listener
++    {
++    public:
++        Listener(const QJsonObject &cfg, quint32 ip, int tcp, int udp, const std::string &device)
++            : m_key(QHostAddress(ip).toString() + u':' + QString::number(tcp))
++            , m_tcp(cfg, Channel::Mode::TcpBinding, ip, tcp, device), m_udp(cfg, Channel::Mode::UdpBinding, ip, udp, device)
++            , m_http(cfg, Channel::Mode::HttpKeepalive, ip, tcp, device)
++            , m_strategy(cfg[u"strategy"].toString())
++        {
++        }
++
++        ~Listener() override
++        {
++            const std::lock_guard guard(stateLock);
++            listeners.remove(m_key);
++            changed |= (tracker_port || dht_port);
++        }
++
++        void tick(const sender &send, bool tcp, bool utp, bool dht) override
++        {
++            m_http.tick(tcp, send);
++            tcp_port = m_tcp.tick(tcp, send);
++            udp_port = m_udp.tick(utp || dht, send);
++            const int peerUdp = utp ? udp_port : 0;
++            const int primary = tcp_port ? tcp_port : peerUdp;
++            const int secondary = peerUdp ? peerUdp : tcp_port;
++            const int tracker = (m_strategy == u"utp") ? secondary : primary;
++            const int peer = dht ? ((m_strategy == u"tcp") ? primary : secondary) : 0;
++            implied = peer && (peer == peerUdp);
++            const QJsonObject snapshot {{u"tcp"_s, m_tcp.status()}, {u"http"_s, m_http.status()}
++                , {u"udp"_s, m_udp.status()}, {u"utp_port"_s, peerUdp}
++                , {u"tracker_port"_s, tracker}, {u"dht_port"_s, peer}};
++            if (snapshot == m_previous)
++                return;
++            m_previous = snapshot;
++            const std::lock_guard guard(stateLock);
++            changed |= (tracker_port != tracker) || (dht_port != peer);
++            tracker_port = tracker;
++            dht_port = peer;
++            listeners[m_key] = snapshot;
++        }
++
++        bool receive(std::uint32_t ip, int port, const char *buf, int size) override
++        {
++            return (size <= 4116) && m_udp.receive({ip, port}, QByteArray::fromRawData(buf, size));
++        }
++
++    private:
++        const QString m_key;
++        Channel m_tcp, m_udp, m_http;
++        const QString m_strategy;
++        QJsonObject m_previous;
++    };
++#endif
++}
++
++QJsonObject AutoStun::status()
++{
++    const auto enabled = config().value(u"enabled");
++    const std::lock_guard guard(stateLock);
++    return {{u"enabled"_s, enabled}, {u"listeners"_s, listeners}
++#ifdef TORRENT_HAS_AUTOSTUN
++        , {u"supported"_s, true}
++#else
++        , {u"supported"_s, false}
++#endif
++    };
++}
++
++bool AutoStun::takeMappingChange()
++{
++    const std::lock_guard guard(stateLock);
++    return std::exchange(changed, false);
++}
++
++void BitTorrent::SessionImpl::refreshAutoStun()
++{
++#ifdef TORRENT_HAS_AUTOSTUN
++    const auto cfg = AutoStun::config();
++    if (!cfg[u"enabled"].toBool())
++        m_nativeSession->set_autostun({});
++    else
++        m_nativeSession->set_autostun([cfg](quint32 ip, int tcp, int udp, const std::string &device)
++        {
++            return std::make_shared<Listener>(cfg, ip, tcp, udp, device);
++        });
++#endif
++}
+diff --git a/src/base/bittorrent/autostun.h b/src/base/bittorrent/autostun.h
+new file mode 100644
+index 0000000..0eefbcf
+--- /dev/null
++++ b/src/base/bittorrent/autostun.h
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include <QJsonObject>
++
++namespace AutoStun
++{
++    QJsonObject defaults();
++    QJsonObject config();
++    bool validate(const QJsonObject &config);
++    void save(const QJsonObject &config);
++    QJsonObject status();
++    bool takeMappingChange();
++}
+diff --git a/src/base/bittorrent/autostunchannel.h b/src/base/bittorrent/autostunchannel.h
+new file mode 100644
+index 0000000..51271d9
+--- /dev/null
++++ b/src/base/bittorrent/autostunchannel.h
+@@ -0,0 +1,292 @@
++#pragma once
++
++#include <libtorrent/session_handle.hpp>
++#include <boost/asio.hpp>
++#include <chrono>
++#include <QDateTime>
++#include <QJsonArray>
++#include <QJsonObject>
++
++#include "stunmessage.h"
++
++namespace AutoStun
++{
++    using namespace Qt::StringLiterals;
++    using namespace std::chrono_literals;
++    namespace asio = boost::asio;
++    using Tcp = asio::ip::tcp;
++    using Error = boost::system::error_code;
++    using Clock = std::chrono::steady_clock;
++
++    // Polled by the LT network thread. Socket callbacks never access the UI.
++    class Channel
++    {
++    public:
++        enum class Mode { TcpBinding, UdpBinding, HttpKeepalive };
++
++        Channel(const QJsonObject &cfg, const Mode mode, const quint32 ip, const int port, const std::string &device)
++            : m_tcp(mode != Mode::UdpBinding), m_http(mode == Mode::HttpKeepalive), m_local(ip), m_port(port), m_device(device)
++            , m_servers(cfg[m_tcp ? u"tcp_servers" : u"udp_servers"].toArray())
++            , m_keepalive(cfg[m_tcp ? u"tcp_keepalive_servers" : u"udp_keepalive_servers"].toArray())
++            , m_interval(cfg[m_tcp ? u"tcp_keepalive_interval" : u"udp_keepalive_interval"].toInt())
++            , m_refresh(cfg[u"refresh_interval"].toInt())
++        {
++        }
++
++        int tick(const bool enabled, const libtorrent::autostun_listener::sender &send)
++        {
++            const auto now = Clock::now();
++            if (!enabled)
++            {
++                if (m_state != u"disabled")
++                {
++                    reset();
++                    m_mapping = m_candidate = {};
++                    m_probeAt = {};
++                    m_next = {};
++                    m_state = u"disabled"_s;
++                }
++                return 0;
++            }
++            if (m_busy && (now >= m_timeout))
++                fail();
++            if (m_mapping.port && ((now - m_last) > ((m_tcp ? m_refresh : m_interval) + 20s)))
++            {
++                m_mapping = {};
++                m_state = u"expired"_s;
++            }
++            if (!m_busy && (now >= m_next))
++                start();
++            if (m_busy && m_io.stopped())
++                m_io.restart();
++            if (m_busy)
++                m_io.poll();
++            if (m_send)
++            {
++                m_send = false;
++                send(m_target.ip, m_target.port, m_request.constData(), m_request.size());
++            }
++            return m_mapping.port;
++        }
++
++        bool receive(const Endpoint from, const QByteArray &data)
++        {
++            if (!m_busy || (m_target != from) || (data.mid(4, 16) != m_request.mid(4, 16)))
++                return false;
++            finish(data);
++            return true;
++        }
++
++        QJsonObject status() const
++        {
++            return {{u"state"_s, m_state}, {u"local_port"_s, m_port}
++                , {u"external_ip"_s, m_mapping.port ? QHostAddress(m_mapping.ip).toString() : QString()}
++                , {u"external_port"_s, m_mapping.port}, {u"inbound_verified"_s, false}
++                , {u"last_probe"_s, m_timestamp}};
++        }
++
++    private:
++        void reset()
++        {
++            m_busy = m_send = false;
++            ++m_generation;
++            m_resolver.cancel();
++            Error ec;
++            m_socket.close(ec);
++        }
++
++        void fail()
++        {
++            reset();
++            m_state = u"retrying"_s;
++            m_next = Clock::now() + std::chrono::seconds(1 << std::min(m_failures, 6));
++            m_failures = std::min(m_failures + 1, 6);
++            m_probeAt = {};
++        }
++
++        void finish(const QByteArray &data)
++        {
++            const Endpoint ep = decode(data, m_request);
++            if (!ep.port)
++                return fail();
++            m_busy = false;
++            if (m_tcp)
++                reset();
++            m_failures = 0;
++            m_timestamp = QDateTime::currentSecsSinceEpoch();
++            m_last = Clock::now();
++            if (!m_candidate.port && (m_servers.size() > 1))
++            {
++                // Avoid advertising a transient port before the second probe.
++                m_state = u"probing"_s;
++                m_next = m_probeAt = m_last + 2s;
++            }
++            else if (m_candidate.port && (m_candidate != ep))
++            {
++                m_mapping = {};
++                m_state = u"unstable"_s;
++                m_probeAt = {};
++                m_next = m_last + 5s;
++            }
++            else
++            {
++                m_mapping = ep;
++                m_state = u"mapped"_s;
++                m_next = m_tcp ? m_probeAt : std::min(m_last + m_interval, m_probeAt);
++            }
++            m_candidate = ep;
++        }
++
++        void start()
++        {
++            m_busy = true;
++            m_target = {};
++            m_timeout = Clock::now() + 8s;
++            if (!m_mapping.port)
++                m_state = u"probing"_s;
++            const bool probe = !m_http && (m_tcp || (Clock::now() >= m_probeAt));
++            if (probe)
++                m_probeAt = Clock::now() + m_refresh;
++            const auto &list = probe ? m_servers : m_keepalive;
++            auto &index = probe ? m_serverIndex : m_keepIndex;
++            if (!m_http || !m_socket.is_open())
++                m_server = list.at(index++ % list.size()).toString();
++            const QString &server = m_server;
++            if (m_http)
++            {
++                m_request = "HEAD / HTTP/1.1\r\nHost: " + server.toLatin1()
++                    + "\r\nConnection: keep-alive\r\n\r\n";
++                if (m_socket.is_open())
++                {
++                    exchange();
++                    return;
++                }
++            }
++            else
++                m_request = bindingRequest();
++
++            const auto generation = ++m_generation;
++            m_resolver.async_resolve(Tcp::v4(), server.section(u':', 0, 0).toStdString()
++                , server.section(u':', 1).toStdString(), [this, generation](const Error &ec, const Tcp::resolver::results_type &results)
++            {
++                if (generation != m_generation)
++                    return;
++                if (ec || results.empty())
++                    return fail();
++                const auto remote = results.begin()->endpoint();
++                m_target = {remote.address().to_v4().to_uint(), remote.port()};
++                if (!m_tcp)
++                    m_send = true;
++                else
++                    connectTo(remote);
++            });
++        }
++
++        void connectTo(const Tcp::endpoint &remote)
++        {
++            Error ec;
++            m_socket.close(ec);
++            m_socket.open(Tcp::v4(), ec);
++            if (ec)
++                return fail();
++            m_socket.set_option(Tcp::socket::reuse_address(true), ec);
++            if (ec)
++                return fail();
++#if defined(__linux__) && defined(SO_REUSEPORT)
++            const int opt = 1;
++            const int fd = m_socket.native_handle();
++            if (::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) != 0)
++                return fail();
++            if (!m_device.empty() && (::setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE
++                , m_device.c_str(), m_device.size() + 1) != 0))
++                return fail();
++#endif
++            m_socket.bind(Tcp::endpoint(asio::ip::address_v4(m_local), m_port), ec);
++            if (ec)
++                return fail();
++            m_socket.async_connect(remote, [this, generation = m_generation](const Error &error)
++            {
++                if (generation != m_generation)
++                    return;
++                if (error)
++                    return fail();
++                exchange();
++            });
++        }
++
++        void exchange()
++        {
++            auto data = std::make_shared<QByteArray>(m_request);
++            asio::async_write(m_socket, asio::buffer(data->constData(), data->size())
++                , [this, data, generation = m_generation](const Error &ec, size_t)
++            {
++                if (generation != m_generation)
++                    return;
++                if (ec)
++                    return fail();
++                if (m_http)
++                {
++                    auto headers = std::make_shared<asio::streambuf>(16384);
++                    asio::async_read_until(m_socket, *headers, "\r\n\r\n"
++                        , [this, generation, headers](const Error &error, size_t length)
++                    {
++                        if (generation != m_generation)
++                            return;
++                        if (error)
++                            return fail();
++                        const auto response = QByteArray(static_cast<const char *>(headers->data().data()), length).toLower();
++                        if (!response.startsWith("http/1."))
++                            return fail();
++                        m_busy = false;
++                        m_failures = 0;
++                        m_timestamp = QDateTime::currentSecsSinceEpoch();
++                        m_next = Clock::now() + m_interval;
++                        m_state = u"alive"_s;
++                        if (response.contains("\r\nconnection: close") || response.startsWith("http/1.0"))
++                            reset();
++                    });
++                    return;
++                }
++                data->resize(20);
++                asio::async_read(m_socket, asio::buffer(data->data(), 20)
++                    , [this, data, generation](const Error &error, size_t)
++                {
++                    if (generation != m_generation)
++                        return;
++                    const int size = qFromBigEndian<quint16>(data->constData() + 2);
++                    if (error || !size || (size > 4096))
++                        return fail();
++                    data->resize(20 + size);
++                    asio::async_read(m_socket, asio::buffer(data->data() + 20, size)
++                        , [this, data, generation](const Error &readError, size_t)
++                    {
++                        if (generation == m_generation)
++                        {
++                            if (readError)
++                                return fail();
++                            finish(*data);
++                        }
++                    });
++                });
++            });
++        }
++
++        const bool m_tcp, m_http;
++        const quint32 m_local;
++        const int m_port;
++        const std::string m_device;
++        const QJsonArray m_servers, m_keepalive;
++        const std::chrono::seconds m_interval, m_refresh;
++        asio::io_context m_io;
++        Tcp::resolver m_resolver {m_io};
++        Tcp::socket m_socket {m_io};
++        Endpoint m_mapping, m_candidate, m_target;
++        Clock::time_point m_last {}, m_next {}, m_probeAt {}, m_timeout {};
++        QByteArray m_request;
++        QString m_state, m_server;
++        qint64 m_timestamp = 0;
++        unsigned m_generation = 0, m_serverIndex = 0, m_keepIndex = 0;
++        int m_failures = 0;
++        bool m_busy = false, m_send = false;
++    };
++}
+diff --git a/src/base/bittorrent/autostunsettings.cpp b/src/base/bittorrent/autostunsettings.cpp
+new file mode 100644
+index 0000000..1e73e48
+--- /dev/null
++++ b/src/base/bittorrent/autostunsettings.cpp
+@@ -0,0 +1,67 @@
++#include "autostun.h"
++
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QRegularExpression>
++
++#include "base/settingsstorage.h"
++
++using namespace Qt::StringLiterals;
++
++namespace
++{
++    const QString storageKey = u"BitTorrent/Session/AutoSTUN"_s;
++}
++
++QJsonObject AutoStun::defaults()
++{
++    const QJsonArray tcp {u"turn.cloudflare.com:3478"_s, u"stun.nextcloud.com:3478"_s
++        , u"stunserver2025.stunprotocol.org:3478"_s};
++    const QJsonArray udp {u"stun.cloudflare.com:3478"_s, u"stun.l.google.com:19302"_s, u"stun.nextcloud.com:3478"_s};
++    return {{u"enabled"_s, false}, {u"strategy"_s, u"auto"_s}
++        , {u"tcp_servers"_s, tcp}, {u"udp_servers"_s, udp}
++        , {u"tcp_keepalive_servers"_s, QJsonArray {u"qq.com:80"_s}}, {u"udp_keepalive_servers"_s, udp}
++        , {u"tcp_keepalive_interval"_s, 30}, {u"udp_keepalive_interval"_s, 15}
++        , {u"refresh_interval"_s, 300}};
++}
++
++bool AutoStun::validate(const QJsonObject &cfg)
++{
++    if (!cfg[u"enabled"].isBool() || !QStringList {u"auto"_s, u"tcp"_s, u"utp"_s}.contains(cfg[u"strategy"].toString()))
++        return false;
++    const auto keys = defaults().keys();
++    for (const auto &key : keys)
++    {
++        if (key.endsWith(u"_servers"))
++        {
++            const auto servers = cfg[key].toArray();
++            if (servers.isEmpty() || (servers.size() > 16))
++                return false;
++            static const QRegularExpression host(uR"(^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?:[0-9]{1,5}\z)"_s);
++            for (const auto &item : servers)
++            {
++                const auto name = item.toString();
++                if (!host.match(name).hasMatch() || !name.section(u':', 1).toUShort())
++                    return false;
++            }
++        }
++        if (key.endsWith(u"_interval"))
++        {
++            const int seconds = cfg[key].toInt();
++            if ((seconds < 5) || (seconds > 3600))
++                return false;
++        }
++    }
++    return true;
++}
++
++QJsonObject AutoStun::config()
++{
++    const auto saved = QJsonDocument::fromJson(SettingsStorage::instance()->loadValue<QByteArray>(storageKey)).object();
++    return validate(saved) ? saved : defaults();
++}
++
++void AutoStun::save(const QJsonObject &cfg)
++{
++    SettingsStorage::instance()->storeValue(storageKey, QJsonDocument(cfg).toJson(QJsonDocument::Compact));
++}
+diff --git a/src/base/bittorrent/session.h b/src/base/bittorrent/session.h
+index df5d4f5..e7f35a3 100644
+--- a/src/base/bittorrent/session.h
++++ b/src/base/bittorrent/session.h
+@@ -519,6 +519,7 @@ namespace BitTorrent
+         virtual void setAntiLeechIPUpdateIntervalMinutes(int minutes) = 0;
+         virtual bool isAntiLeechBanUnknownPeers() const = 0;
+         virtual void setAntiLeechBanUnknownPeers(bool enabled) = 0;
++        virtual void refreshAutoStun() = 0;
+         virtual QJsonObject antiLeechStatistics() const = 0;
+         virtual void refreshAntiLeechIPSubscriptions() = 0;
+         virtual bool isAntiLeechShadowBanEnabled() const = 0;
+diff --git a/src/base/bittorrent/sessionimpl.cpp b/src/base/bittorrent/sessionimpl.cpp
+index 366020f..d12918b 100644
+--- a/src/base/bittorrent/sessionimpl.cpp
++++ b/src/base/bittorrent/sessionimpl.cpp
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include "sessionimpl.h"
++#include "autostun.h"
+ 
+ #include <algorithm>
+ #include <concepts>
+@@ -1882,6 +1883,27 @@ void SessionImpl::initializeNativeSession()
+     LogMsg(tr("Anonymous mode: %1").arg(isAnonymousModeEnabled() ? tr("ON") : tr("OFF")), Log::INFO);
+     LogMsg(tr("Encryption support: %1").arg((encryption() == 0) ? tr("ON") : ((encryption() == 1) ? tr("FORCED") : tr("OFF"))), Log::INFO);
+ 
++    refreshAutoStun();
++    auto *stunTimer = new QTimer(this);
++    connect(stunTimer, &QTimer::timeout, this, [this]()
++    {
++        if (!AutoStun::takeMappingChange())
++            return;
++        for (const TorrentImpl *torrent : asConst(m_torrents))
++        {
++            if (torrent->isStopped())
++                continue;
++            try
++            {
++                torrent->nativeHandle().force_reannounce();
++                if (isDHTEnabled() && !torrent->isPrivate())
++                    torrent->nativeHandle().force_dht_announce();
++            }
++            catch (const std::exception &) {}
++        }
++    });
++    stunTimer->start(30000);
++
+     m_nativeSession->set_alert_notify([this]()
+     {
+         QMetaObject::invokeMethod(this, &SessionImpl::readAlerts, Qt::QueuedConnection);
+diff --git a/src/base/bittorrent/sessionimpl.h b/src/base/bittorrent/sessionimpl.h
+index 65d1c8d..74eabc7 100644
+--- a/src/base/bittorrent/sessionimpl.h
++++ b/src/base/bittorrent/sessionimpl.h
+@@ -497,6 +497,7 @@ namespace BitTorrent
+         void setAntiLeechIPUpdateIntervalMinutes(int minutes) override;
+         bool isAntiLeechBanUnknownPeers() const override;
+         void setAntiLeechBanUnknownPeers(bool enabled) override;
++        void refreshAutoStun() override;
+         QJsonObject antiLeechStatistics() const override;
+         void refreshAntiLeechIPSubscriptions() override;
+         bool isAntiLeechShadowBanEnabled() const override;
+diff --git a/src/base/bittorrent/stunmessage.h b/src/base/bittorrent/stunmessage.h
+new file mode 100644
+index 0000000..229d734
+--- /dev/null
++++ b/src/base/bittorrent/stunmessage.h
+@@ -0,0 +1,62 @@
++#pragma once
++
++#include <QByteArray>
++#include <QHostAddress>
++#include <QRandomGenerator>
++#include <QtEndian>
++
++namespace AutoStun
++{
++    struct Endpoint
++    {
++        quint32 ip = 0;
++        int port = 0;
++        bool operator==(const Endpoint &) const = default;
++    };
++
++    // RFC 8489 Binding success, IPv4 only. Validate the complete TLV sequence.
++    inline Endpoint decode(const QByteArray &packet, const QByteArray &request)
++    {
++        const char *p = packet.constData();
++        if ((packet.size() < 20) || (qFromBigEndian<quint16>(p) != 0x0101)
++            || (qFromBigEndian<quint16>(p + 2) != packet.size() - 20)
++            || (packet.mid(4, 16) != request.mid(4, 16)))
++            return {};
++
++        Endpoint result;
++        for (int pos = 20; pos < packet.size();)
++        {
++            if ((packet.size() - pos) < 4)
++                return {};
++            const int type = qFromBigEndian<quint16>(p + pos);
++            const int length = qFromBigEndian<quint16>(p + pos + 2);
++            pos += 4;
++            const int padded = (length + 3) & ~3;
++            if ((pos + padded) > packet.size())
++                return {};
++            if (((type == 0x20) || ((type == 1) && !result.port)) && (length == 8) && (p[pos + 1] == 1))
++            {
++                const quint32 mask = (type == 0x20) ? 0x2112A442u : 0;
++                result.ip = qFromBigEndian<quint32>(p + pos + 4) ^ mask;
++                result.port = qFromBigEndian<quint16>(p + pos + 2) ^ (mask >> 16);
++            }
++            pos += padded;
++        }
++        const QHostAddress address(result.ip);
++        if (!result.ip || address.isLoopback() || address.isMulticast() || address.isLinkLocal()
++            || (result.ip >= 0xf0000000u))
++            return {};
++        return result;
++    }
++
++    inline QByteArray bindingRequest()
++    {
++        QByteArray request = QByteArray::fromHex("000100002112a442");
++        for (int i = 0; i < 3; ++i)
++        {
++            const quint32 word = QRandomGenerator::system()->generate();
++            request.append(reinterpret_cast<const char *>(&word), sizeof(word));
++        }
++        return request;
++    }
++}

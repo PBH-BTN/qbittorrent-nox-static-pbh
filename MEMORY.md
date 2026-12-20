@@ -9,12 +9,19 @@
 
 ## 关键技术决策
 - **需求与规范目录**：需求目标、协议规范统一归档在 `specs/`（`specs/goal.md`、`specs/private-protocol.md`），避免与上游 `docs/` Astro 站点混淆。
-- **现场补丁工作流**：`./shield.bash checkout [版本]` 将完整源码工作区 `.work/qbittorrent-<版本>` 暴露为根目录同名链接，复用已有开发现场。源码中正常提交后用 `git rebuild-patches` 导出，根仓库只提交补丁（`patches/shield/common/` 下 11 个），详见 `SHIELD.md`。别名配置在项目的上游镜像，不改全局 Git 配置。两个上游驱动脚本除 `qbt_legacy_mode` 默认值（`no` vs `yes`）外保持一致。
+- **现场补丁工作流**：`./shield.bash checkout [版本]` 将完整源码工作区 `.work/qbittorrent-<版本>` 暴露为根目录同名链接，复用已有开发现场。源码中正常提交后用 `git rebuild-patches` 导出，根仓库只提交补丁（`patches/shield/common/` 下 14 个），详见 `SHIELD.md`。别名配置在项目的上游镜像，不改全局 Git 配置。两个上游驱动脚本除 `qbt_legacy_mode` 默认值（`no` vs `yes`）外保持一致。
 - **插件化边界**：Peer 过滤、BEP-10 原始 `v` 捕获、私有种子 `(PTMode)` 后缀、未知 Peer 拒绝与 Shadow Ban 均通过内置 `lt::torrent_plugin` / `lt::peer_plugin`（`NativeTorrentExtension`）实现，不修改 libtorrent 源码，不新建动态插件框架。
 - **私有种子豁免与计数原则**：`shield_ignore_private_torrents`（默认 `true`）统一约束规则、IP 订阅、未知 Peer 拒绝与 Shadow Ban；现有全局/手动封禁保持上游逻辑。统计只记录拒绝总数（及按种子计数），不保存被拒 Peer 历史列表。
 - **后端 API 契约**：`/api/v2/app/preferences` 与 `setPreferences` 读写经校验的 `shield_*` 配置（规则含 `matchType`、`pattern`、`enabled` 及可选 `comment`；非法规则返回 HTTP 400）。`/api/v2/sync/torrentPeers` 额外返回 `ext_raw_peer_id_client`、`ext_raw_peer_name_client`（原始字节 Base64）与 `ext_peer_info`（含数字 `flags` 位集）。
 - **构建与打包一致性**：`scripts/build-static.bash` 与 `packaging/package-{deb,spk,fpk,docker,all}.bash` 供本地手动与 `.github/workflows/shield-build.yml` 共用（`scripts/ci-matrix.py` 生成 56 组构建矩阵并按平台支持矩阵分发格式）。FPK 固定使用官方 `fnpack` `1.3.4`（已核验 SHA-256），默认生成未签名本地调试包，正式签名需配合 `--fpk-sign`。
 - **当前交付边界**：WebUI 反吸血选项卡（`0009`）与 `ph_socialext` 后端/WebUI（`0010`–`0011`）已完成并通过 Code Review 与双 LT 调试构建实测；`dist/` 中的 x86_64 静态交付物仍为 8 补丁基线，待按需重编静态产物并提交根仓库。
+
+## AutoSTUN 增量
+
+- `specs/autostun.md` 记录设计。新增共享补丁 `0012`（STUN、HTTP 保活、映射策略）、`0013`（配置和状态 API）、`0014`（WebUI 和简体中文）。原有 11 个补丁不变。
+- LT 的改动独立于反吸血插件。`patches/libtorrent/{1.2.20,2.0.16}/autostun.patch` 为每个 IPv4 监听接口提供网络线程回调和宣告选择。必须配套构建库与头文件。TCP 保活默认使用 `qq.com:80`，服务端关闭后下次重连。UDP STUN 与 uTP、DHT 共用 Socket。
+- 两版 qBittorrent 均通过 14 补丁重放，双 LT 补丁通过应用检查。四种组合完成 Linux x86_64 动态构建。`tests/runtime-autostun.py` 验证 TCP 入站、uTP 转发下载、私有 Tracker、BEP 10 握手、DHT 报文、匿名模式、撤销与恢复。WebUI 通过浏览器保存回读。上游仅在 LT2 启用 SAM 配置，该路径通过模拟 SAM 的 I2P Tracker 隔离检查。
+- 尚未验证真实运营商 NAT1 入站、公网 I2P 网络和多架构静态打包。下文记录之前的独立基线。
 
 ## 已验证基线（x86_64，8 补丁静态 + 11 补丁调试构建）
 - **补丁与脚本回归**：全部 11 个补丁在 `5.3.1` 与 `5.3.0` 上均干净应用（`bash shield.bash check-patches`）；`tests/patch-workflow.bash`、`tests/build-static-inputs.bash`、`tests/build-static-modules.bash`、`tests/test-ci-matrix.py`、`shellcheck -x` 与 `shield-build.yml` 的 `actionlint` 均通过（继承的上游旧工作流保留 62 条原有基线诊断）。
@@ -43,5 +50,5 @@
 ## 待办事项
 - [x] 恢复并完成 WebUI 反吸血选项卡（`src/webui/www`，补丁 `0009`）。
 - [x] 完成 `specs/private-protocol.md`（`ph_socialext` 后端插件/WebAPI `0010` 与 WebUI Peer 列/详情模态框 `0011`）及 Code Review 修复。
-- [ ] 重编包含全部 11 个补丁的 x86_64 双 LT 静态 `dist/` 产物并整理根仓库 `git commit`。
+- [ ] 重编包含全部 14 个补丁的 x86_64 双 LT 静态 `dist/` 产物并整理根仓库 `git commit`。
 - [ ] 按需在 CI/本地扩展其余架构构建，并推进真实 NAS 环境、可信 FPK 签名与 systemd 实机验证。

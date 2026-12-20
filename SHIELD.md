@@ -138,6 +138,29 @@ NAS 服务脚本的本机环境模拟、静态探针封装测试与真实 NAS �
 - `ext_raw_peer_name_client`：原始扩展握手 `v` 字节的 Base64；没有提供时为空。
 - `ext_peer_info`：当前 LT 版本/ABI 可用的 `peer_info` 数据字段，flags 等位集为数字；`time_duration` 字段为毫秒，端点为 `{address, port}`，pieces 为布尔数组，pid 为 Base64。不伪造当前 ABI 中不存在的字段。
 
+## AutoSTUN
+
+在 WebUI 设置的 AutoSTUN 选项卡中启用。默认关闭，适用于允许外部新连接的 IPv4 NAT。开启后会直接访问配置的服务器，服务器能看到出口地址。代理和匿名模式下暂停，I2P 和 IPv6 不使用这些映射。映射成功只表示取得了外部端点，公网入站还取决于 NAT 过滤和防火墙。
+
+TCP、UDP 分开探测。BT TCP 使用监听端口主动连接 TCP STUN，HTTP 保活默认向 `qq.com:80` 发送 `HEAD /` 并请求连接复用，不跟随跳转。服务端可能关闭连接，下次保活会重连。uTP 和 DHT 共用实际 UDP Socket，UDP 保活服务器需响应 STUN Binding。
+
+自动策略下 Tracker 优先 TCP，DHT 优先可用的 uTP。有效映射优先于手动配置的宣告端口。BEP 10 握手的 `p` 提供 TCP 回连端口，DHT PORT 消息提供 UDP 端口。标准 PEX 传播其他 Peer 的端点，不能同时为本机发布两个不同端口。映射无效时恢复原有端口选择。详见 [设计和测试计划](specs/autostun.md)。
+
+WebAPI 沿用 `/api/v2/app/preferences` 和 `/api/v2/app/setPreferences`，下表字段统一加 `shield_autostun_` 前缀。
+
+| 字段 | 用途 |
+| --- | --- |
+| `enabled` | 布尔开关 |
+| `strategy` | `auto`、`tcp`、`utp` |
+| `tcp_servers`、`udp_servers` | 各 1 至 16 个 `host:port` 字符串 |
+| `tcp_keepalive_servers`、`udp_keepalive_servers` | HTTP 和 UDP STUN 保活列表，格式同上 |
+| `tcp_keepalive_interval`、`udp_keepalive_interval`、`refresh_interval` | 5 至 3600 秒，默认分别为 30、15、300 |
+| `defaults` | 只读预设 |
+
+`GET /api/v2/shield/autoStunStatus` 返回 `supported`、`enabled` 和按本地监听端点组织的 `listeners`。端口值为零表示没有 AutoSTUN 覆盖。`POST /api/v2/shield/autoStunRefresh` 重新加载已保存的配置并探测，两次请求至少间隔 5 秒。
+
+开发构建先在对应版本的 libtorrent 源码上应用 `patches/libtorrent/<版本>/autostun.patch`，重新构建并安装匹配的头文件和库，再编译 ShieldEdition。静态构建沿用现有版本补丁加载流程。运行时回归需在有非回环 IPv4 的独立 Linux 容器内安装 Python 3 和 `python3-libtorrent`，运行 `python3 tests/runtime-autostun.py /path/to/qbittorrent-nox`。测试使用临时配置、本地 STUN、HTTP、Tracker、DHT 和模拟 SAM 服务，禁止对生产实例运行。
+
 ## 验证边界
 
 ```bash
