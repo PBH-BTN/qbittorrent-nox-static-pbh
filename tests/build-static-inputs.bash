@@ -31,7 +31,7 @@ set -u
 fail() { printf 'FAKE DOCKER FAIL: %s\n' "$*" >&2; exit 1; }
 fixture="$SHIELD_INPUT_FIXTURE"
 project="${fixture}/project"
-declare -A mounts=()
+declare -A mounts=() readonly_mounts=()
 readonly_count=0
 cpuset=""
 printf '%q ' "$@" > "${fixture}/docker-args.log"
@@ -44,6 +44,7 @@ while (($#)); do
 			target="${spec#*:}"
 			mounts["${target%%:*}"]="$source_path"
 			if [[ $target == *:ro ]]; then
+				readonly_mounts["${target%%:*}"]="$source_path"
 				((readonly_count += 1))
 			fi
 			shift 2
@@ -59,7 +60,7 @@ snapshot=""
 for target in /workspace/qbt-nox-static.bash /workspace/scripts/build-static.bash /workspace/patches; do
 	path="${mounts["$target"]:-}"
 	[[ $path == "${project}/.work/build-input/"* ]] || fail "not a frozen input: ${target}"
-	[[ $(cat "${fixture}/docker-args.log") == *"${path}:${target}:ro"* ]] || fail "not read-only: ${target}"
+	[[ ${readonly_mounts["$target"]:-} == "$path" ]] || fail "not read-only: ${target}"
 	[[ -n $snapshot ]] || snapshot="${path%/*}"
 	[[ ${path%/*} == "$snapshot" ]] || fail "different snapshots"
 done

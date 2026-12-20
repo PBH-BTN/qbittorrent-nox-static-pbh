@@ -11,9 +11,6 @@ else
 	downloads="$state/downloads"
 fi
 pidfile="$state/qbittorrent.pid"
-port=8080
-[[ ! -f "$state/webui-port" ]] || read -r port < "$state/webui-port"
-[[ $port =~ ^[0-9]+$ && $port -ge 1024 && $port -le 65535 ]] || exit 1
 
 running() {
 	local pid expected actual
@@ -36,22 +33,33 @@ start_error() {
 
 case "${1:-}" in
 	start)
-		running && exit 0
-		if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then
-			start_error "WebUI port $port is already in use; stop the conflicting service first."
+		port=8080
+		[[ ! -f "$state/webui-port" ]] || read -r port < "$state/webui-port"
+		[[ $port =~ ^[1-9][0-9]{3,4}$ && $port -ge 1024 && $port -le 65535 ]] || start_error 'Invalid WebUI port.'
+		child=""
+		if ! running; then
+			if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then
+				start_error "WebUI port $port is already in use; stop the conflicting service first."
+			fi
+			mkdir -p "$state" "$downloads" || exit 1
+			umask 002
+			"$target/bin/qbittorrent-nox" --confirm-legal-notice --profile="$state" --webui-port="$port" --save-path="$downloads" >> "$state/qbittorrent.log" 2>&1 &
+			child="$!"
+			printf '%s\n' "$child" > "$pidfile" || {
+				kill -TERM "$child"
+				exit 1
+			}
 		fi
-		mkdir -p "$state" "$downloads" || exit 1
-		umask 002
-		"$target/bin/qbittorrent-nox" --confirm-legal-notice --profile="$state" --webui-port="$port" --save-path="$downloads" >> "$state/qbittorrent.log" 2>&1 &
-		printf '%s\n' "$!" > "$pidfile" || exit 1
 		for ((attempt = 0; attempt < 30; attempt++)); do
-			running || break
-			if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then exit 0; fi
+			if running; then
+				if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then exit 0; fi
+			elif [[ -z $child ]] || ! kill -0 "$child" 2> /dev/null; then
+				break
+			fi
 			sleep 1
 		done
-		if running; then
-			read -r pid < "$pidfile"
-			kill -TERM "$pid" || exit 1
+		if [[ -n $child ]] && running; then
+			kill -TERM "$child" || exit 1
 		fi
 		start_error 'WebUI did not become ready; inspect qbittorrent.log in the package data directory.'
 		;;

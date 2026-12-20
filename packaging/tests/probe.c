@@ -2,6 +2,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <sys/select.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,13 +41,19 @@ int main(int argc, char **argv)
         fprintf(file, "uid=%ld gid=%ld\n", (long)getuid(), (long)getgid());
         fclose(file);
     }
+    sigset_t signals, previous;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGINT);
+    if (sigprocmask(SIG_BLOCK, &signals, &previous))
+        return 3;
     struct sigaction action = {0};
     action.sa_handler = stop;
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGINT, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
     int server = socket(AF_INET, SOCK_STREAM, 0);
-    if (server < 0)
+    if (server < 0 || fcntl(server, F_SETFL, O_NONBLOCK) < 0)
         return 3;
     int yes = 1;
     setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
@@ -56,9 +64,17 @@ int main(int argc, char **argv)
     if (bind(server, (void *)&address, sizeof(address)) || listen(server, 8))
         return 4;
     while (!stopped) {
+        fd_set readers;
+        FD_ZERO(&readers);
+        FD_SET(server, &readers);
+        int ready = pselect(server + 1, &readers, NULL, NULL, NULL, &previous);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready < 0)
+            return 5;
         int client = accept(server, NULL, NULL);
         if (client < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                 continue;
             return 5;
         }

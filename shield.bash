@@ -134,7 +134,7 @@ guard_worktree() {
 mark_exported() {
 	local marker
 	marker="$(git -C "$1" rev-parse --git-path shield-exported-head)" || return 1
-	git -C "$1" rev-parse HEAD > "$marker"
+	git -C "$1" rev-parse "${2:-HEAD}" > "$marker"
 }
 
 cmd_checkout() {
@@ -159,6 +159,12 @@ cmd_checkout() {
 		msg_err "Not a Shield worktree: ${wt}"
 		return 1
 	else
+		local git_dir
+		git_dir="$(git -C "$wt" rev-parse --absolute-git-dir)" || return 1
+		if [[ -d "$git_dir/rebase-apply" ]]; then
+			msg_err "Unfinished patch application in $wt; run git am --continue or git am --abort there."
+			return 1
+		fi
 		base="$(git -C "$wt" rev-parse --verify "shield-base-${ver}")" || return 1
 		if [[ "$(git -C "$wt" rev-parse HEAD)" == "$base" ]]; then
 			cmd_apply "$ver" || return 1
@@ -313,34 +319,52 @@ cmd_rebuild() {
 		return 1
 	fi
 
-	local commit_count
-	if ! git -C "$wt" merge-base --is-ancestor "$base_tag" HEAD \
-		|| [[ -n "$(git -C "$wt" rev-list --merges "${base_tag}..HEAD")" ]]; then
+	local commit_count head commit backup
+	head="$(git -C "$wt" rev-parse HEAD)" || return 1
+	if ! git -C "$wt" merge-base --is-ancestor "$base_tag" "$head" \
+		|| [[ -n "$(git -C "$wt" rev-list --merges "${base_tag}..${head}")" ]]; then
 		msg_err "Export requires a linear commit stack based on ${base_tag}."
 		return 1
 	fi
-	commit_count="$(git -C "$wt" rev-list --count "${base_tag}..HEAD")" || return 1
+	commit_count="$(git -C "$wt" rev-list --count "${base_tag}..${head}")" || return 1
 	if [[ $commit_count -eq 0 ]]; then
 		msg_err "No commits ahead of ${base_tag} in ${wt}; nothing to export."
 		return 1
 	fi
+	while read -r commit; do
+		if git -C "$wt" diff-tree --quiet "$commit^" "$commit"; then
+			msg_err "Remove empty commit $commit before export."
+			return 1
+		fi
+	done < <(git -C "$wt" rev-list "${base_tag}..${head}")
 
-	tmp_dir="$(mktemp -d "${work_dir}/rebuild.XXXXXX")" || return 1
-	if ! git -C "$wt" format-patch --no-signature --zero-commit -N -o "$tmp_dir" "${base_tag}..HEAD" > /dev/null; then
+	mkdir -p "$patches_root" || return 1
+	tmp_dir="$(mktemp -d "${patches_root}/.rebuild.XXXXXXXX")" || return 1
+	backup="$tmp_dir/previous"
+	mkdir "$tmp_dir/new" || return 1
+	if [[ -d $out_dir ]]; then
+		cp -a "$out_dir/." "$tmp_dir/new/" || return 1
+		rm -f "$tmp_dir/new/"*.patch || return 1
+	fi
+	if ! git -C "$wt" format-patch --no-cover-letter --no-signature --zero-commit -N -o "$tmp_dir/new" "${base_tag}..${head}" > /dev/null; then
 		rm -rf "$tmp_dir"
 		msg_err "git format-patch failed."
 		return 1
 	fi
-
-	mkdir -p "$out_dir" || return 1
-	# Only replace the selected, validated patch directory after successful export.
-	rm -f "${out_dir}"/*.patch || return 1
-	mv "${tmp_dir}"/*.patch "$out_dir"/ || return 1
-	rmdir "$tmp_dir" || return 1
 	if [[ $target != common ]]; then
-		: > "${out_dir}/.complete-series" || return 1
+		: > "$tmp_dir/new/.complete-series" || return 1
 	fi
-	mark_exported "$wt" || return 1
+	if [[ -d $out_dir ]]; then
+		mv "$out_dir" "$backup" || return 1
+	fi
+	if ! mv "$tmp_dir/new" "$out_dir"; then
+		if [[ -d $backup ]]; then
+			mv "$backup" "$out_dir" || msg_err "Restore previous patches from $backup."
+		fi
+		return 1
+	fi
+	rm -rf "$tmp_dir" || return 1
+	mark_exported "$wt" "$head" || return 1
 
 	msg_ok "Rebuilt ${commit_count} patch file(s) into ${out_dir#"${script_dir}/"}."
 	msg_info "From the ShieldEdition root, run ./shield.bash check-patches and review git status -- patches/shield."

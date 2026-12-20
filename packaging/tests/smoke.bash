@@ -88,6 +88,11 @@ run env TRIM_APPDEST="$nas_target" TRIM_PKGVAR="$work/state" TRIM_DATA_SHARE_PAT
 	bash "$work/spk/scripts/start-stop-status" start
 run curl --fail --silent http://127.0.0.1:18080/
 run env TRIM_APPDEST="$nas_target" TRIM_PKGVAR="$work/state" TRIM_DATA_SHARE_PATHS="$work/downloads" \
+	bash "$work/spk/scripts/start-stop-status" start
+: > "$work/state/webui-port"
+expect 1 env TRIM_APPDEST="$nas_target" TRIM_PKGVAR="$work/state" TRIM_DATA_SHARE_PATHS="$work/downloads" \
+	bash "$work/spk/scripts/start-stop-status" start
+run env TRIM_APPDEST="$nas_target" TRIM_PKGVAR="$work/state" TRIM_DATA_SHARE_PATHS="$work/downloads" \
 	bash "$work/spk/scripts/start-stop-status" status
 run env TRIM_APPDEST="$nas_target" TRIM_PKGVAR="$work/state" TRIM_DATA_SHARE_PATHS="$work/downloads" \
 	bash "$work/spk/scripts/start-stop-status" stop
