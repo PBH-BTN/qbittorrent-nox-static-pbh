@@ -53,12 +53,32 @@ main() {
 			;;
 	esac
 
+	local emulator="$arch" host
+	if [[ $inside == yes ]]; then
+		host="$(uname -m)" || return 1
+	else
+		host="$(docker info --format '{{.Architecture}}')" || return 1
+	fi
+	case "$arch" in
+		x86) emulator=i386 ;;
+		armhf | armv7) emulator=arm ;;
+		powerpc) emulator=ppc ;;
+		ppc64el) emulator=ppc64le ;;
+	esac
+	local needs_qemu=no
+	if [[ $host != "$emulator" && "$host/$arch" != x86_64/x86 ]]; then
+		needs_qemu=yes
+	fi
+
 	if [[ $inside == no ]]; then
 		if [[ -f "${repo_dir}/.qbt_env" ]]; then
 			printf '%s\n' 'Move .qbt_env aside before using the reproducible container entrypoint; use shield.bash build for custom settings.' >&2
 			return 1
 		fi
 		local -a docker_limits=()
+		if [[ $needs_qemu == yes ]]; then
+			docker_limits+=(-v /proc/sys/fs/binfmt_misc:/run/shield-binfmt:ro)
+		fi
 		if [[ -n ${SHIELD_CPUSET:-} ]]; then
 			docker_limits+=(--cpuset-cpus "$SHIELD_CPUSET")
 		fi
@@ -70,7 +90,6 @@ main() {
 		cp -R -- "${repo_dir}/patches" "${snapshot}/patches" || return 1
 		printf 'Frozen build inputs: %s\n' "$snapshot"
 		docker run --rm "${docker_limits[@]}" \
-			-v /proc/sys/fs/binfmt_misc:/run/shield-binfmt:ro \
 			-v "${repo_dir}:/workspace" -w /workspace \
 			-v "${snapshot}/qbt-nox-static.bash:/workspace/qbt-nox-static.bash:ro" \
 			-v "${snapshot}/build-static.bash:/workspace/scripts/build-static.bash:ro" \
@@ -81,15 +100,7 @@ main() {
 		return $?
 	fi
 
-	local emulator="$arch" host
-	host="$(uname -m)" || return 1
-	case "$arch" in
-		x86) emulator=i386 ;;
-		armhf | armv7) emulator=arm ;;
-		powerpc) emulator=ppc ;;
-		ppc64el) emulator=ppc64le ;;
-	esac
-	if [[ $host != "$emulator" && "$host/$arch" != x86_64/x86 ]]; then
+	if [[ $needs_qemu == yes ]]; then
 		local handler="/run/shield-binfmt/qemu-$emulator"
 		if ! grep -qx enabled /run/shield-binfmt/status 2> /dev/null \
 			|| ! grep -qx enabled "$handler" 2> /dev/null || ! grep -q '^flags: .*F' "$handler"; then

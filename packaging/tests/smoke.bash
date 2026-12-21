@@ -119,7 +119,7 @@ if [[ -n ${2:-} ]]; then
 fi
 if [[ ${RUN_DOCKER:-0} == 1 ]]; then
 	run docker run --rm -v "$work/out:/packages:ro" debian:trixie bash -c '
-		apt-get update && apt-get install -y --no-install-recommends adduser || exit 1
+		apt-get update && apt-get install -y --no-install-recommends adduser ca-certificates || exit 1
 		dpkg-deb --info /packages/'"$stem"'.deb || exit 1
 		dpkg -i /packages/'"$stem"'.deb || exit 1
 		id qbittorrent-shield-lt2 || exit 1
