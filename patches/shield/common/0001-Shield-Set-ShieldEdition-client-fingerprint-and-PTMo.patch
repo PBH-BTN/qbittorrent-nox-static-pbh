@@ -1,0 +1,492 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Thu, 10 Dec 2026 05:21:20 +0800
+Subject: [PATCH] Shield: Set ShieldEdition client fingerprint and PTMode
+
+---
+ src/base/CMakeLists.txt                       |  1 +
+ src/base/bittorrent/extensiondata.h           |  4 +
+ .../bittorrent/nativesessionextension.cpp     |  7 +-
+ src/base/bittorrent/nativesessionextension.h  |  6 ++
+ .../bittorrent/nativetorrentextension.cpp     | 73 ++++++++++++++++++-
+ src/base/bittorrent/nativetorrentextension.h  | 13 +++-
+ src/base/bittorrent/session.h                 |  3 +
+ src/base/bittorrent/sessionimpl.cpp           | 23 +++++-
+ src/base/bittorrent/sessionimpl.h             |  8 ++
+ src/base/bittorrent/shieldstate.h             | 50 +++++++++++++
+ src/base/bittorrent/torrentimpl.cpp           | 11 +++
+ src/base/bittorrent/torrentimpl.h             |  2 +
+ 12 files changed, 195 insertions(+), 6 deletions(-)
+ create mode 100644 src/base/bittorrent/shieldstate.h
+
+diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
+index 41809ce..0a9e341 100644
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -33,6 +33,7 @@ add_library(qbt_base STATIC
+     bittorrent/sessionimpl.h
+     bittorrent/sessionstatus.h
+     bittorrent/sharelimits.h
++    bittorrent/shieldstate.h
+     bittorrent/speedmonitor.h
+     bittorrent/sslparameters.h
+     bittorrent/torrent.h
+diff --git a/src/base/bittorrent/extensiondata.h b/src/base/bittorrent/extensiondata.h
+index 9df0f61..a40b91c 100644
+--- a/src/base/bittorrent/extensiondata.h
++++ b/src/base/bittorrent/extensiondata.h
+@@ -28,6 +28,7 @@
+ 
+ #pragma once
+ 
++#include <memory>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -35,6 +36,8 @@
+ #include <libtorrent/announce_entry.hpp>
+ #include <libtorrent/torrent_status.hpp>
+ 
++#include "shieldstate.h"
++
+ #ifdef QBT_USES_LIBTORRENT2
+ #include <libtorrent/client_data.hpp>
+ using LTClientData = lt::client_data_t;
+@@ -47,4 +50,5 @@ struct ExtensionData
+     lt::torrent_status status;
+     std::vector<lt::announce_entry> trackers;
+     std::set<std::string> urlSeeds;
++    std::shared_ptr<BitTorrent::ShieldTorrentState> shieldState = std::make_shared<BitTorrent::ShieldTorrentState>();
+ };
+diff --git a/src/base/bittorrent/nativesessionextension.cpp b/src/base/bittorrent/nativesessionextension.cpp
+index 2386c03..cb068af 100644
+--- a/src/base/bittorrent/nativesessionextension.cpp
++++ b/src/base/bittorrent/nativesessionextension.cpp
+@@ -42,6 +42,11 @@ namespace
+     }
+ }
+ 
++NativeSessionExtension::NativeSessionExtension(std::shared_ptr<BitTorrent::ShieldSessionState> shieldSessionState)
++    : m_shieldSessionState {std::move(shieldSessionState)}
++{
++}
++
+ bool NativeSessionExtension::isSessionListening() const
+ {
+     const QReadLocker locker {&m_lock};
+@@ -60,7 +65,7 @@ lt::feature_flags_t NativeSessionExtension::implemented_features()
+ 
+ std::shared_ptr<lt::torrent_plugin> NativeSessionExtension::new_torrent(const lt::torrent_handle &torrentHandle, LTClientData clientData)
+ {
+-    return std::make_shared<NativeTorrentExtension>(torrentHandle, static_cast<ExtensionData *>(clientData));
++    return std::make_shared<NativeTorrentExtension>(torrentHandle, static_cast<ExtensionData *>(clientData), m_shieldSessionState);
+ }
+ 
+ void NativeSessionExtension::on_alert(const lt::alert *alert)
+diff --git a/src/base/bittorrent/nativesessionextension.h b/src/base/bittorrent/nativesessionextension.h
+index 28ef256..8760278 100644
+--- a/src/base/bittorrent/nativesessionextension.h
++++ b/src/base/bittorrent/nativesessionextension.h
+@@ -28,6 +28,8 @@
+ 
+ #pragma once
+ 
++#include <memory>
++
+ #include <libtorrent/extensions.hpp>
+ #include <libtorrent/fwd.hpp>
+ #include <libtorrent/session_handle.hpp>
+@@ -35,10 +37,13 @@
+ #include <QReadWriteLock>
+ 
+ #include "extensiondata.h"
++#include "shieldstate.h"
+ 
+ class NativeSessionExtension final : public lt::plugin
+ {
+ public:
++    explicit NativeSessionExtension(std::shared_ptr<BitTorrent::ShieldSessionState> shieldSessionState);
++
+     bool isSessionListening() const;
+ 
+ private:
+@@ -50,6 +55,7 @@ private:
+     void handleSessionStatsAlert(const lt::session_stats_alert *alert);
+ 
+     lt::session_handle m_nativeSession;
++    std::shared_ptr<BitTorrent::ShieldSessionState> m_shieldSessionState;
+ 
+     mutable QReadWriteLock m_lock;
+     bool m_isSessionListening = false;
+diff --git a/src/base/bittorrent/nativetorrentextension.cpp b/src/base/bittorrent/nativetorrentextension.cpp
+index e460afd..ef1f3db 100644
+--- a/src/base/bittorrent/nativetorrentextension.cpp
++++ b/src/base/bittorrent/nativetorrentextension.cpp
+@@ -28,11 +28,54 @@
+ 
+ #include "nativetorrentextension.h"
+ 
++#include <string>
++
++#include <libtorrent/entry.hpp>
++#include <libtorrent/peer_connection_handle.hpp>
++#include <libtorrent/torrent_info.hpp>
+ #include <libtorrent/torrent_status.hpp>
+ 
+-NativeTorrentExtension::NativeTorrentExtension(const lt::torrent_handle &torrentHandle, ExtensionData *data)
++#include "base/version.h"
++
++namespace
++{
++    class ShieldPeerPlugin final : public lt::peer_plugin
++    {
++    public:
++        ShieldPeerPlugin(std::shared_ptr<BitTorrent::ShieldSessionState> sessionState
++                , std::shared_ptr<BitTorrent::ShieldTorrentState> torrentState)
++            : m_sessionState {std::move(sessionState)}
++            , m_torrentState {std::move(torrentState)}
++        {
++        }
++
++        void add_handshake(lt::entry &handshake) override
++        {
++            if (!m_sessionState || !m_torrentState)
++                return;
++
++            if (m_sessionState->anonymousMode.load(std::memory_order_relaxed))
++                return;
++
++            if (m_sessionState->ignorePrivateTorrents.load(std::memory_order_relaxed)
++                    && m_torrentState->isPrivate.load(std::memory_order_relaxed))
++            {
++                handshake["v"] = std::string("qBittorrent-ShieldEdition/" QBT_VERSION_2 " (PTMode)");
++            }
++        }
++
++    private:
++        std::shared_ptr<BitTorrent::ShieldSessionState> m_sessionState;
++        std::shared_ptr<BitTorrent::ShieldTorrentState> m_torrentState;
++    };
++}
++
++NativeTorrentExtension::NativeTorrentExtension(const lt::torrent_handle &torrentHandle, ExtensionData *data
++        , std::shared_ptr<BitTorrent::ShieldSessionState> sessionState)
+     : m_torrentHandle {torrentHandle}
+     , m_data {data}
++    , m_sessionState {std::move(sessionState)}
++    , m_torrentState {(data && data->shieldState) ? data->shieldState : std::make_shared<BitTorrent::ShieldTorrentState>()}
+ {
+     // NOTE: `data` may not exist if a torrent is added behind the scenes to download metadata
+ 
+@@ -41,6 +84,11 @@ NativeTorrentExtension::NativeTorrentExtension(const lt::torrent_handle &torrent
+         m_data->status = m_torrentHandle.status();
+         m_data->trackers = m_torrentHandle.trackers();
+         m_data->urlSeeds = m_torrentHandle.url_seeds();
++        updateTorrentPrivacy(m_data->status.torrent_file.lock());
++    }
++    else
++    {
++        updateTorrentPrivacy(m_torrentHandle.torrent_file());
+     }
+ 
+     on_state(m_data ? m_data->status.state : m_torrentHandle.status({}).state);
+@@ -51,8 +99,22 @@ NativeTorrentExtension::~NativeTorrentExtension()
+     delete m_data;
+ }
+ 
++std::shared_ptr<lt::peer_plugin> NativeTorrentExtension::new_connection(const lt::peer_connection_handle &peerConnection)
++{
++    if (peerConnection.type() != lt::connection_type::bittorrent)
++        return {};
++
++    return std::make_shared<ShieldPeerPlugin>(m_sessionState, m_torrentState);
++}
++
+ void NativeTorrentExtension::on_state(const lt::torrent_status::state_t state)
+ {
++    if (!m_torrentState->hasMetadata.load(std::memory_order_relaxed)
++            && (state != lt::torrent_status::downloading_metadata))
++    {
++        updateTorrentPrivacy(m_torrentHandle.torrent_file());
++    }
++
+     if ((m_state == lt::torrent_status::downloading_metadata)
+             || (m_state == lt::torrent_status::checking_files))
+     {
+@@ -62,3 +124,12 @@ void NativeTorrentExtension::on_state(const lt::torrent_status::state_t state)
+ 
+     m_state = state;
+ }
++
++void NativeTorrentExtension::updateTorrentPrivacy(const std::shared_ptr<const lt::torrent_info> &torrentInfo)
++{
++    if (!torrentInfo)
++        return;
++
++    m_torrentState->isPrivate.store(torrentInfo->priv(), std::memory_order_relaxed);
++    m_torrentState->hasMetadata.store(true, std::memory_order_relaxed);
++}
+diff --git a/src/base/bittorrent/nativetorrentextension.h b/src/base/bittorrent/nativetorrentextension.h
+index 4aed9e1..98c9e27 100644
+--- a/src/base/bittorrent/nativetorrentextension.h
++++ b/src/base/bittorrent/nativetorrentextension.h
+@@ -28,21 +28,30 @@
+ 
+ #pragma once
+ 
++#include <memory>
++
+ #include <libtorrent/extensions.hpp>
++#include <libtorrent/fwd.hpp>
+ #include <libtorrent/torrent_handle.hpp>
+ 
+ #include "extensiondata.h"
++#include "shieldstate.h"
+ 
+ class NativeTorrentExtension final : public lt::torrent_plugin
+ {
+ public:
+-    NativeTorrentExtension(const lt::torrent_handle &torrentHandle, ExtensionData *data);
+-    ~NativeTorrentExtension();
++    NativeTorrentExtension(const lt::torrent_handle &torrentHandle, ExtensionData *data
++            , std::shared_ptr<BitTorrent::ShieldSessionState> sessionState);
++    ~NativeTorrentExtension() override;
+ 
+ private:
++    std::shared_ptr<lt::peer_plugin> new_connection(const lt::peer_connection_handle &peerConnection) override;
+     void on_state(lt::torrent_status::state_t state) override;
++    void updateTorrentPrivacy(const std::shared_ptr<const lt::torrent_info> &torrentInfo);
+ 
+     lt::torrent_handle m_torrentHandle;
+     lt::torrent_status::state_t m_state = lt::torrent_status::checking_resume_data;
+     ExtensionData *m_data = nullptr;
++    std::shared_ptr<BitTorrent::ShieldSessionState> m_sessionState;
++    std::shared_ptr<BitTorrent::ShieldTorrentState> m_torrentState;
+ };
+diff --git a/src/base/bittorrent/session.h b/src/base/bittorrent/session.h
+index 9f2810b..b6748de 100644
+--- a/src/base/bittorrent/session.h
++++ b/src/base/bittorrent/session.h
+@@ -502,6 +502,9 @@ namespace BitTorrent
+ 
+         virtual qint64 freeDiskSpace() const = 0;
+ 
++        virtual bool isAntiLeechIgnorePrivateTorrents() const = 0;
++        virtual void setAntiLeechIgnorePrivateTorrents(bool enabled) = 0;
++
+     signals:
+         void startupProgressUpdated(int progress);
+         void addTorrentFailed(const InfoHash &infoHash, const QString &reason);
+diff --git a/src/base/bittorrent/sessionimpl.cpp b/src/base/bittorrent/sessionimpl.cpp
+index a203687..3d48445 100644
+--- a/src/base/bittorrent/sessionimpl.cpp
++++ b/src/base/bittorrent/sessionimpl.cpp
+@@ -131,7 +131,7 @@ const std::chrono::seconds FREEDISKSPACE_CHECK_TIMEOUT = 30s;
+ namespace
+ {
+     const char PEER_ID[] = "qB";
+-    const auto USER_AGENT = QStringLiteral("qBittorrent/" QBT_VERSION_2);
++    const auto USER_AGENT = QStringLiteral("qBittorrent-ShieldEdition/" QBT_VERSION_2);
+     const QString DEFAULT_DHT_BOOTSTRAP_NODES = u"dht.libtorrent.org:25401, dht.transmissionbt.com:6881, router.bt.ouinet.work:6881"_s;
+ 
+     Path makeUniqueFilePath(const Path &dirPath, const QString &baseName, const QString &extension)
+@@ -643,6 +643,8 @@ SessionImpl::SessionImpl(QObject *parent)
+     , m_I2POutboundLengthVariance {BITTORRENT_SESSION_KEY(u"I2P/OutboundLengthVariance"_s), 0, clampValue(-7, 7)}
+     , m_torrentContentRemoveOption {BITTORRENT_SESSION_KEY(u"TorrentContentRemoveOption"_s), TorrentContentRemoveOption::Delete}
+     , m_startPaused {BITTORRENT_SESSION_KEY(u"StartPaused"_s)}
++    , m_antiLeechIgnorePrivateTorrents {BITTORRENT_SESSION_KEY(u"AntiLeech/IgnorePrivateTorrents"_s), true}
++    , m_shieldSessionState {std::make_shared<ShieldSessionState>()}
+     , m_seedingLimitTimer {new QTimer(this)}
+     , m_resumeDataTimer {new QTimer(this)}
+     , m_ioThread {new QThread}
+@@ -659,6 +661,8 @@ SessionImpl::SessionImpl(QObject *parent)
+         .mode = m_shareLimitsMode,
+         .action = m_shareLimitAction
+     };
++    m_shieldSessionState->ignorePrivateTorrents.store(m_antiLeechIgnorePrivateTorrents, std::memory_order_relaxed);
++    m_shieldSessionState->anonymousMode.store(m_isAnonymousModeEnabled, std::memory_order_relaxed);
+     // It is required to perform async access to libtorrent sequentially
+     m_asyncWorker->setMaxThreadCount(1);
+     m_asyncWorker->setObjectName("SessionImpl m_asyncWorker");
+@@ -1886,7 +1890,7 @@ void SessionImpl::initializeNativeSession()
+         m_nativeSession->add_extension(&lt::create_i2p_pex_plugin);
+ #endif
+ 
+-    auto nativeSessionExtension = std::make_shared<NativeSessionExtension>();
++    auto nativeSessionExtension = std::make_shared<NativeSessionExtension>(m_shieldSessionState);
+     m_nativeSession->add_extension(nativeSessionExtension);
+     m_nativeSessionExtension = nativeSessionExtension.get();
+ }
+@@ -4947,6 +4951,7 @@ void SessionImpl::setAnonymousModeEnabled(const bool enabled)
+     if (enabled != m_isAnonymousModeEnabled)
+     {
+         m_isAnonymousModeEnabled = enabled;
++        m_shieldSessionState->anonymousMode.store(enabled, std::memory_order_relaxed);
+         configureDeferred();
+         LogMsg(tr("Anonymous mode: %1").arg(isAnonymousModeEnabled() ? tr("ON") : tr("OFF"))
+             , Log::INFO);
+@@ -5436,6 +5441,20 @@ qint64 SessionImpl::freeDiskSpace() const
+     return m_freeDiskSpace;
+ }
+ 
++bool SessionImpl::isAntiLeechIgnorePrivateTorrents() const
++{
++    return m_antiLeechIgnorePrivateTorrents;
++}
++
++void SessionImpl::setAntiLeechIgnorePrivateTorrents(const bool enabled)
++{
++    if (enabled != m_antiLeechIgnorePrivateTorrents)
++    {
++        m_antiLeechIgnorePrivateTorrents = enabled;
++        m_shieldSessionState->ignorePrivateTorrents.store(enabled, std::memory_order_relaxed);
++    }
++}
++
+ bool SessionImpl::isListening() const
+ {
+     return m_nativeSessionExtension->isSessionListening();
+diff --git a/src/base/bittorrent/sessionimpl.h b/src/base/bittorrent/sessionimpl.h
+index 2cad64b..ecd449d 100644
+--- a/src/base/bittorrent/sessionimpl.h
++++ b/src/base/bittorrent/sessionimpl.h
+@@ -31,6 +31,7 @@
+ 
+ #include <chrono>
+ #include <functional>
++#include <memory>
+ #include <utility>
+ #include <vector>
+ 
+@@ -56,6 +57,7 @@
+ #include "categoryoptions.h"
+ #include "session.h"
+ #include "sessionstatus.h"
++#include "shieldstate.h"
+ #include "torrentinfo.h"
+ 
+ class QString;
+@@ -479,6 +481,9 @@ namespace BitTorrent
+ 
+         qint64 freeDiskSpace() const override;
+ 
++        bool isAntiLeechIgnorePrivateTorrents() const override;
++        void setAntiLeechIgnorePrivateTorrents(bool enabled) override;
++
+         // Torrent interface
+         void handleTorrentResumeDataRequested(const TorrentImpl *torrent);
+         void handleTorrentShareLimitChanged(TorrentImpl *torrent);
+@@ -817,6 +822,9 @@ namespace BitTorrent
+         CachedSettingValue<int> m_I2POutboundLengthVariance;
+         CachedSettingValue<TorrentContentRemoveOption> m_torrentContentRemoveOption;
+         SettingValue<bool> m_startPaused;
++        CachedSettingValue<bool> m_antiLeechIgnorePrivateTorrents;
++
++        std::shared_ptr<ShieldSessionState> m_shieldSessionState;
+ 
+         lt::session *m_nativeSession = nullptr;
+         NativeSessionExtension *m_nativeSessionExtension = nullptr;
+diff --git a/src/base/bittorrent/shieldstate.h b/src/base/bittorrent/shieldstate.h
+new file mode 100644
+index 0000000..171b12a
+--- /dev/null
++++ b/src/base/bittorrent/shieldstate.h
+@@ -0,0 +1,50 @@
++/*
++ * Bittorrent Client using Qt and libtorrent.
++ * Copyright (C) 2026  qBittorrent-ShieldEdition Contributors
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
++ *
++ * In addition, as a special exception, the copyright holders give permission to
++ * link this program with the OpenSSL project's "OpenSSL" library (or with
++ * modified versions of it that use the same license as the "OpenSSL" library),
++ * and distribute the linked executables. You must obey the GNU General Public
++ * License in all respects for all of the code used other than "OpenSSL".  If you
++ * modify file(s), you may extend this exception to your version of the file(s),
++ * but you are not obligated to do so. If you do not wish to do so, delete this
++ * exception statement from your version.
++ */
++
++#pragma once
++
++#include <atomic>
++
++#include <QtTypes>
++
++namespace BitTorrent
++{
++    struct ShieldTorrentState
++    {
++        std::atomic<bool> isPrivate {false};
++        std::atomic<bool> hasMetadata {false};
++        std::atomic<quint64> rejectedPeerCount {0};
++    };
++
++    struct ShieldSessionState
++    {
++        std::atomic<bool> ignorePrivateTorrents {true};
++        std::atomic<bool> anonymousMode {false};
++        std::atomic<quint64> rejectedPeerCount {0};
++    };
++}
+diff --git a/src/base/bittorrent/torrentimpl.cpp b/src/base/bittorrent/torrentimpl.cpp
+index 6361a4b..1952331 100644
+--- a/src/base/bittorrent/torrentimpl.cpp
++++ b/src/base/bittorrent/torrentimpl.cpp
+@@ -389,6 +389,12 @@ TorrentImpl::TorrentImpl(SessionImpl *session, const lt::torrent_handle &nativeH
+     for (const std::string &urlSeed : extensionData->urlSeeds)
+         m_urlSeeds.append(QString::fromStdString(urlSeed));
+     m_nativeStatus = extensionData->status;
++    m_shieldState = extensionData->shieldState;
++    if (m_shieldState && hasMetadata())
++    {
++        m_shieldState->isPrivate.store(isPrivate(), std::memory_order_relaxed);
++        m_shieldState->hasMetadata.store(true, std::memory_order_relaxed);
++    }
+ 
+     m_addedTime = QDateTime::fromSecsSinceEpoch(m_nativeStatus.added_time);
+     if (m_nativeStatus.completed_time > 0)
+@@ -1902,6 +1908,11 @@ void TorrentImpl::endReceivedMetadataHandling(const Path &savePath, const PathLi
+ 
+     const std::shared_ptr<lt::torrent_info> metadata = std::const_pointer_cast<lt::torrent_info>(nativeTorrentInfo());
+     m_torrentInfo = TorrentInfo(*metadata);
++    if (m_shieldState)
++    {
++        m_shieldState->isPrivate.store(isPrivate(), std::memory_order_relaxed);
++        m_shieldState->hasMetadata.store(true, std::memory_order_relaxed);
++    }
+     m_filePriorities.reserve(filesCount());
+     const auto nativeIndexes = m_torrentInfo.nativeIndexes();
+ 
+diff --git a/src/base/bittorrent/torrentimpl.h b/src/base/bittorrent/torrentimpl.h
+index 39b201e..0629b7c 100644
+--- a/src/base/bittorrent/torrentimpl.h
++++ b/src/base/bittorrent/torrentimpl.h
+@@ -50,6 +50,7 @@
+ #include "base/path.h"
+ #include "base/tagset.h"
+ #include "infohash.h"
++#include "shieldstate.h"
+ #include "speedmonitor.h"
+ #include "sslparameters.h"
+ #include "torrent.h"
+@@ -394,5 +395,6 @@ namespace BitTorrent
+         QList<std::int64_t> m_filesProgress;
+ 
+         bool m_deferredRequestResumeDataInvoked = false;
++        std::shared_ptr<ShieldTorrentState> m_shieldState;
+     };
+ }

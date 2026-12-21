@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Thu, 10 Dec 2026 05:50:06 +0800
+Subject: [PATCH] Shield: Add private-aware shadow banning through peer plugin
+ requests
+
+---
+ .../bittorrent/nativetorrentextension.cpp     | 29 ++++++++++++++
+ src/base/bittorrent/session.h                 |  4 ++
+ src/base/bittorrent/sessionimpl.cpp           | 39 +++++++++++++++++++
+ src/base/bittorrent/sessionimpl.h             |  6 +++
+ src/base/bittorrent/shieldstate.h             | 16 ++++++++
+ 5 files changed, 94 insertions(+)
+
+diff --git a/src/base/bittorrent/nativetorrentextension.cpp b/src/base/bittorrent/nativetorrentextension.cpp
+index 2562a8a..9c537ff 100644
+--- a/src/base/bittorrent/nativetorrentextension.cpp
++++ b/src/base/bittorrent/nativetorrentextension.cpp
+@@ -101,6 +101,16 @@ namespace
+             check();
+         }
+ 
++        bool on_request(const lt::peer_request &) override
++        {
++            return isShadowBanned();
++        }
++
++        bool write_request(const lt::peer_request &) override
++        {
++            return isShadowBanned();
++        }
++
+         void add_handshake(lt::entry &handshake) override
+         {
+             if (!m_sessionState || !m_torrentState)
+@@ -117,6 +127,25 @@ namespace
+         }
+ 
+     private:
++        bool isShadowBanned() const
++        {
++            if (!m_sessionState || !m_sessionState->shadowBanEnabled.load(std::memory_order_relaxed))
++                return false;
++            if (m_sessionState->ignorePrivateTorrents.load(std::memory_order_relaxed)
++                && (!m_torrentState->hasMetadata.load(std::memory_order_acquire)
++                    || m_torrentState->isPrivate.load(std::memory_order_relaxed)))
++                return false;
++
++            auto address = m_connection.remote().address();
++            if (address.is_v6() && address.to_v6().is_v4_mapped())
++            {
++                const auto bytes = address.to_v6().to_bytes();
++                address = lt::address_v4((std::uint32_t(bytes[12]) << 24)
++                    | (std::uint32_t(bytes[13]) << 16) | (std::uint32_t(bytes[14]) << 8) | bytes[15]);
++            }
++            return m_sessionState->isShadowBanned(address.to_string());
++        }
++
+         void check()
+         {
+             if (m_rejected || m_connection.is_disconnecting() || !m_sessionState)
+diff --git a/src/base/bittorrent/session.h b/src/base/bittorrent/session.h
+index 1bc1a4f..42f61d6 100644
+--- a/src/base/bittorrent/session.h
++++ b/src/base/bittorrent/session.h
+@@ -518,6 +518,10 @@ namespace BitTorrent
+         virtual void setAntiLeechBanUnknownPeers(bool enabled) = 0;
+         virtual QJsonObject antiLeechStatistics() const = 0;
+         virtual void refreshAntiLeechIPSubscriptions() = 0;
++        virtual bool isAntiLeechShadowBanEnabled() const = 0;
++        virtual void setAntiLeechShadowBanEnabled(bool enabled) = 0;
++        virtual QStringList antiLeechShadowBannedIPs() const = 0;
++        virtual void setAntiLeechShadowBannedIPs(const QStringList &ips) = 0;
+ 
+     signals:
+         void startupProgressUpdated(int progress);
+diff --git a/src/base/bittorrent/sessionimpl.cpp b/src/base/bittorrent/sessionimpl.cpp
+index e5e5a2a..4b2f9ee 100644
+--- a/src/base/bittorrent/sessionimpl.cpp
++++ b/src/base/bittorrent/sessionimpl.cpp
+@@ -645,6 +645,8 @@ SessionImpl::SessionImpl(QObject *parent)
+     , m_startPaused {BITTORRENT_SESSION_KEY(u"StartPaused"_s)}
+     , m_antiLeechIgnorePrivateTorrents {BITTORRENT_SESSION_KEY(u"AntiLeech/IgnorePrivateTorrents"_s), true}
+     , m_antiLeechBanUnknownPeers {BITTORRENT_SESSION_KEY(u"AntiLeech/BanUnknownPeers"_s), false}
++    , m_antiLeechShadowBanEnabled {BITTORRENT_SESSION_KEY(u"AntiLeech/ShadowBanEnabled"_s), false}
++    , m_antiLeechShadowBannedIPs {BITTORRENT_SESSION_KEY(u"AntiLeech/ShadowBannedIPs"_s)}
+     , m_shieldSessionState {std::make_shared<ShieldSessionState>()}
+     , m_seedingLimitTimer {new QTimer(this)}
+     , m_resumeDataTimer {new QTimer(this)}
+@@ -666,6 +668,8 @@ SessionImpl::SessionImpl(QObject *parent)
+     m_shieldSessionState->anonymousMode.store(m_isAnonymousModeEnabled, std::memory_order_relaxed);
+     m_shieldSessionState->banUnknownPeers.store(m_antiLeechBanUnknownPeers, std::memory_order_relaxed);
+     m_antiLeechManager = new AntiLeechManager(m_shieldSessionState, this);
++    m_shieldSessionState->shadowBanEnabled.store(m_antiLeechShadowBanEnabled, std::memory_order_relaxed);
++    setAntiLeechShadowBannedIPs(m_antiLeechShadowBannedIPs);
+     // It is required to perform async access to libtorrent sequentially
+     m_asyncWorker->setMaxThreadCount(1);
+     m_asyncWorker->setObjectName("SessionImpl m_asyncWorker");
+@@ -5451,6 +5455,41 @@ qint64 SessionImpl::freeDiskSpace() const
+     return m_freeDiskSpace;
+ }
+ 
++bool SessionImpl::isAntiLeechShadowBanEnabled() const
++{
++    return m_antiLeechShadowBanEnabled;
++}
++
++void SessionImpl::setAntiLeechShadowBanEnabled(const bool enabled)
++{
++    m_antiLeechShadowBanEnabled = enabled;
++    m_shieldSessionState->shadowBanEnabled.store(enabled, std::memory_order_relaxed);
++}
++
++QStringList SessionImpl::antiLeechShadowBannedIPs() const
++{
++    return m_antiLeechShadowBannedIPs;
++}
++
++void SessionImpl::setAntiLeechShadowBannedIPs(const QStringList &ips)
++{
++    QStringList normalized;
++    std::set<std::string> nativeIPs;
++    for (const QString &ip : ips)
++    {
++        const QHostAddress address {ip};
++        if (address.isNull())
++            continue;
++        bool isIPv4 = false;
++        const quint32 ipv4 = address.toIPv4Address(&isIPv4);
++        const QString canonical = isIPv4 ? QHostAddress(ipv4).toString() : address.toString();
++        if (nativeIPs.insert(canonical.toStdString()).second)
++            normalized.append(canonical);
++    }
++    m_antiLeechShadowBannedIPs = normalized;
++    m_shieldSessionState->setShadowBannedIPs(std::move(nativeIPs));
++}
++
+ QJsonArray SessionImpl::antiLeechPeerIdRules() const
+ {
+     return AntiLeechManager::rulesToJsonArray(m_antiLeechManager->peerIdRules());
+diff --git a/src/base/bittorrent/sessionimpl.h b/src/base/bittorrent/sessionimpl.h
+index 613ef0b..6baf3fb 100644
+--- a/src/base/bittorrent/sessionimpl.h
++++ b/src/base/bittorrent/sessionimpl.h
+@@ -496,6 +496,10 @@ namespace BitTorrent
+         void setAntiLeechBanUnknownPeers(bool enabled) override;
+         QJsonObject antiLeechStatistics() const override;
+         void refreshAntiLeechIPSubscriptions() override;
++        bool isAntiLeechShadowBanEnabled() const override;
++        void setAntiLeechShadowBanEnabled(bool enabled) override;
++        QStringList antiLeechShadowBannedIPs() const override;
++        void setAntiLeechShadowBannedIPs(const QStringList &ips) override;
+ 
+         // Torrent interface
+         void handleTorrentResumeDataRequested(const TorrentImpl *torrent);
+@@ -837,6 +841,8 @@ namespace BitTorrent
+         SettingValue<bool> m_startPaused;
+         CachedSettingValue<bool> m_antiLeechIgnorePrivateTorrents;
+         CachedSettingValue<bool> m_antiLeechBanUnknownPeers;
++        CachedSettingValue<bool> m_antiLeechShadowBanEnabled;
++        CachedSettingValue<QStringList> m_antiLeechShadowBannedIPs;
+ 
+         std::shared_ptr<ShieldSessionState> m_shieldSessionState;
+         AntiLeechManager *m_antiLeechManager = nullptr;
+diff --git a/src/base/bittorrent/shieldstate.h b/src/base/bittorrent/shieldstate.h
+index 06c18a6..e4ce38b 100644
+--- a/src/base/bittorrent/shieldstate.h
++++ b/src/base/bittorrent/shieldstate.h
+@@ -35,6 +35,8 @@
+ #include <memory>
+ #include <map>
+ #include <mutex>
++#include <set>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -169,8 +171,21 @@ namespace BitTorrent
+         std::atomic<bool> ignorePrivateTorrents {true};
+         std::atomic<bool> anonymousMode {false};
+         std::atomic<bool> banUnknownPeers {false};
++        std::atomic<bool> shadowBanEnabled {false};
+         std::atomic<quint64> rejectedPeerCount {0};
+ 
++        bool isShadowBanned(const std::string &ip) const
++        {
++            const std::scoped_lock lock {m_snapshotMutex};
++            return m_shadowBannedIPs.contains(ip);
++        }
++
++        void setShadowBannedIPs(std::set<std::string> ips)
++        {
++            const std::scoped_lock lock {m_snapshotMutex};
++            m_shadowBannedIPs = std::move(ips);
++        }
++
+         std::shared_ptr<const ShieldFilterSnapshot> snapshot() const
+         {
+             const std::scoped_lock lock {m_snapshotMutex};
+@@ -186,5 +201,6 @@ namespace BitTorrent
+     private:
+         mutable std::mutex m_snapshotMutex;
+         std::shared_ptr<const ShieldFilterSnapshot> m_snapshot;
++        std::set<std::string> m_shadowBannedIPs;
+     };
+ }

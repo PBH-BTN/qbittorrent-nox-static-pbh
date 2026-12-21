@@ -1,0 +1,103 @@
+name: ShieldEdition build and packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "qBittorrent version from shield-versions, or all"
+        default: all
+        type: string
+      arch:
+        description: "Architecture from shield-architectures, or all"
+        default: x86_64
+        type: string
+      libtorrent:
+        description: "libtorrent series"
+        default: all
+        type: choice
+        options: [all, "1.2", "2.0"]
+  pull_request:
+    paths:
+      - "shield*"
+      - "qbt-nox-static.bash"
+      - "qbittorrent-nox-static.sh"
+      - "patches/shield/**"
+      - "scripts/**"
+      - "tests/**"
+      - "packaging/**"
+      - ".github/workflows/shield-build.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.value }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check shell syntax and patch workflow
+        run: |
+          bash -n shield.bash
+          bash tests/patch-workflow.bash
+          bash tests/build-static-inputs.bash
+          bash tests/build-static-modules.bash
+          bash shield.bash check-patches
+          python3 tests/test-ci-matrix.py
+      - name: Select build matrix
+        id: matrix
+        env:
+          VERSION: ${{ inputs.version || 'all' }}
+          ARCH: ${{ inputs.arch || 'x86_64' }}
+          LIBTORRENT: ${{ inputs.libtorrent || 'all' }}
+        run: |
+          matrix="$(python3 scripts/ci-matrix.py --version "$VERSION" --arch "$ARCH" --libtorrent "$LIBTORRENT")"
+          printf 'value=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    if: github.event_name == 'workflow_dispatch'
+    needs: check
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: matrix.docker
+      - name: Build static binary with the local entrypoint
+        env:
+          VERSION: ${{ matrix.version }}
+          ARCH: ${{ matrix.arch }}
+          LIBTORRENT: ${{ matrix.libtorrent }}
+        run: bash scripts/build-static.bash --version "$VERSION" --arch "$ARCH" --libtorrent "$LIBTORRENT"
+      - name: Install verified official fnpack
+        if: matrix.fpk
+        run: bash scripts/install-fnpack.bash "$RUNNER_TEMP/shield-tools"
+      - name: Package supported formats
+        if: matrix.formats != ''
+        env:
+          VERSION: ${{ matrix.version }}
+          ARCH: ${{ matrix.arch }}
+          LIBTORRENT: ${{ matrix.libtorrent }}
+          FORMATS: ${{ matrix.formats }}
+          FNPACK: ${{ runner.temp }}/shield-tools/fnpack
+        run: |
+          bash packaging/package-all.bash \
+            --binary "dist/$VERSION/lt$LIBTORRENT/$ARCH/qbittorrent-nox" \
+            --version "$VERSION" --arch "$ARCH" --libtorrent "$LIBTORRENT" \
+            --formats "$FORMATS" --output "dist/$VERSION/lt$LIBTORRENT/$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shield-${{ matrix.version }}-lt${{ matrix.libtorrent }}-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

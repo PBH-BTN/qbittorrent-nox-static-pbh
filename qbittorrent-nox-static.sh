@@ -2210,7 +2210,129 @@ _apply_patches() {
 			fi
 		fi
 
+		if [[ ${app_name} == "qbittorrent" ]]; then
+			_apply_shield_patches "$PWD" || exit 1
+		fi
 	fi
+}
+#######################################################################################################################################################
+# Helpers to locate and apply multi-file ShieldEdition patches (common + version overrides)
+#######################################################################################################################################################
+_resolve_shield_patches_root() {
+	if [[ -d "${script_parent_path}/patches/shield" ]]; then
+		printf '%s' "${script_parent_path}/patches/shield"
+	else
+		local cache="${qbt_install_dir}/patches/remote-shield/${app_version[qbittorrent]}"
+		if [[ -f "$cache/.ready" && $(< "$cache/.ready") == "${qbt_patches_url}" ]]; then
+			printf '%s' "$cache"
+		fi
+	fi
+}
+
+_has_shield_patches() {
+	local shield_root
+	shield_root="${1:-$(_resolve_shield_patches_root)}"
+	[[ -n ${shield_root} ]] || return 1
+
+	local ver="${app_version[qbittorrent]}"
+	local file
+	local -a patches=()
+	mapfile -t patches < <(_collect_shield_patches "${shield_root}" "${ver}")
+	((${#patches[@]})) || return 1
+	for file in "${patches[@]}"; do
+		[[ -s ${file} ]] || return 1
+	done
+	return 0
+}
+
+_collect_shield_patches() {
+	local shield_root="$1" ver="$2" pfile pbase
+	local -A selected=()
+	if [[ ! -f "${shield_root}/${ver}/.complete-series" ]]; then
+		for pfile in "${shield_root}/common"/*.patch; do
+			[[ -f ${pfile} ]] || continue
+			selected["${pfile##*/}"]="${pfile}"
+		done
+	fi
+	for pfile in "${shield_root}/${ver}"/*.patch; do
+		[[ -f ${pfile} ]] || continue
+		selected["${pfile##*/}"]="${pfile}"
+	done
+	if ((${#selected[@]})); then
+		while IFS= read -r pbase; do
+			printf '%s\n' "${selected["${pbase}"]}"
+		done < <(printf '%s\n' "${!selected[@]}" | LC_ALL=C sort)
+	fi
+}
+
+_fetch_shield_series() {
+	local stage="$1" patch_repo sub tree
+	local -a repos
+	read -r -a repos <<< "$qbt_patches_url"
+	for patch_repo in "${repos[@]}"; do
+		_git_git clone --quiet --depth=1 --no-checkout "https://github.com/${patch_repo}" "$stage/repo" || return 1
+		tree="$(_git_git -C "$stage/repo" ls-tree -d HEAD -- patches/shield)" || return 1
+		if [[ -n $tree ]]; then
+			_git_git -C "$stage/repo" checkout HEAD -- patches/shield || return 1
+			for sub in common "${app_version[qbittorrent]}"; do
+				[[ -d "$stage/repo/patches/shield/$sub" ]] || continue
+				cp -R "$stage/repo/patches/shield/$sub" "$stage/series/" || return 1
+			done
+		fi
+		rm -rf -- "$stage/repo" || return 1
+	done
+	_has_shield_patches "$stage/series" || return 1
+	printf '%s\n' "$qbt_patches_url" > "$stage/series/.ready"
+}
+
+_prepare_shield_patches() {
+	if [[ -d "${script_parent_path}/patches/shield" ]] || [[ -n $(_resolve_shield_patches_root) ]]; then
+		_has_shield_patches
+		return $?
+	fi
+	local ver="${app_version[qbittorrent]}" root="${qbt_install_dir}/patches/remote-shield" stage
+	[[ -n $qbt_patches_url && $ver =~ ^[[:alnum:]][[:alnum:]._-]*$ ]] || return 1
+	mkdir -p "$root" || return 1
+	stage="$(mktemp -d "$root/.fetch.XXXXXXXX")" || return 1
+	if ! mkdir "$stage/series" || ! _fetch_shield_series "$stage" \
+		|| ! rm -rf -- "${root:?}/${ver:?}" || ! mv "$stage/series" "$root/$ver"; then
+		rm -rf -- "$stage"
+		return 1
+	fi
+	rmdir "$stage" || return 1
+	_has_shield_patches
+}
+
+_apply_shield_patches() {
+	local shield_root
+	shield_root="$(_resolve_shield_patches_root)"
+	local ver="${app_version[qbittorrent]}"
+
+	if [[ -z ${shield_root} ]]; then
+		printf '%s\n' "ERROR: No Shield patches found for ${ver}." >&2
+		return 1
+	fi
+
+	local -a shield_patches=()
+	local pfile source_path source_parent
+	source_path="$(cd -- "${1:-$qbt_dl_folder_path}" && pwd -P)" || return 1
+	source_parent="$(dirname -- "${source_path}")"
+	mapfile -t shield_patches < <(_collect_shield_patches "${shield_root}" "${ver}")
+	if ((${#shield_patches[@]} == 0)); then
+		printf '%s\n' "ERROR: No Shield patches found for ${ver}." >&2
+		return 1
+	fi
+
+	for pfile in "${shield_patches[@]}"; do
+		printf '\n%b\n\n' " ${unicode_green_circle} Applying ShieldEdition patch: ${color_cyan_light}${pfile##*/}${color_end}"
+		if [[ -s ${pfile} ]] \
+			&& GIT_CEILING_DIRECTORIES="${source_parent}" git -C "${source_path}" apply --check --whitespace=nowarn "${pfile}" \
+			&& GIT_CEILING_DIRECTORIES="${source_parent}" git -C "${source_path}" apply --whitespace=nowarn "${pfile}"; then
+			continue
+		fi
+		printf '\n%b\n\n' " ${unicode_red_circle} Failed to apply ShieldEdition patch: ${pfile##*/}"
+		return 1
+	done
 }
 #######################################################################################################################################################
 # A unified download function to handle the processing of various options and directions the script can take.
@@ -2340,7 +2462,7 @@ _download_folder() {
 	local needs_clean_clone=false
 
 	# Force clean clone if patches are detected
-	if [[ -f ${patch_file} && -s ${patch_file} ]] || [[ -f "${patch_dir}/url" ]] || [[ -d "${patch_dir}/source" && -n "$(ls -A "${patch_dir}/source" 2> /dev/null)" ]]; then
+	if [[ -f ${patch_file} && -s ${patch_file} ]] || [[ -f "${patch_dir}/url" ]] || [[ -d "${patch_dir}/source" && -n "$(ls -A "${patch_dir}/source" 2> /dev/null)" ]] || { [[ ${app_name} == "qbittorrent" ]] && _has_shield_patches; }; then
 		needs_clean_clone=true
 		[[ -d ${qbt_dl_folder_path} ]] && printf '\n%b\n' " ${unicode_yellow_circle} Forcing clean clone due to patches"
 	fi
@@ -2513,7 +2635,7 @@ _download_file() {
 	local needs_clean_extract=false
 
 	# Force clean extraction if patches are detected
-	if [[ -f ${patch_file} && -s ${patch_file} ]] || [[ -f "${patch_dir}/url" ]] || [[ -d "${patch_dir}/source" && -n "$(ls -A "${patch_dir}/source" 2> /dev/null)" ]]; then
+	if [[ -f ${patch_file} && -s ${patch_file} ]] || [[ -f "${patch_dir}/url" ]] || [[ -d "${patch_dir}/source" && -n "$(ls -A "${patch_dir}/source" 2> /dev/null)" ]] || { [[ ${app_name} == "qbittorrent" ]] && _has_shield_patches; }; then
 		needs_clean_extract=true
 	fi
 
@@ -4380,6 +4502,10 @@ _qbittorrent() {
 #######################################################################################################################################################
 skipped_false=0
 for app_name in "${qbt_modules_install_processed[@]}"; do
+	if [[ ${app_name} == "qbittorrent" ]] && ! _prepare_shield_patches; then
+		printf '%s\n' "ERROR: Missing or empty Shield patches for ${app_version[qbittorrent]}; refusing an unpatched Shield build." >&2
+		exit 1
+	fi
 	if [[ ${qbt_cache_dir_options} != "bs" ]] && [[ ! -d "${qbt_install_dir}/boost" && ${app_name} =~ (libtorrent|qbittorrent) ]]; then
 		printf '\n%b\n\n' " ${unicode_red_circle}${color_red_light} Warning${color_end} This module depends on the boost module. Use them together: ${color_magenta_light}boost ${app_name}${color_end}"
 	else

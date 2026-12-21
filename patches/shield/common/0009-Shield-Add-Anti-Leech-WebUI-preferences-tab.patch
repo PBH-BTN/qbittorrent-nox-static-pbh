@@ -1,0 +1,696 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Thu, 10 Dec 2026 20:30:35 +0800
+Subject: [PATCH] Shield: Add Anti-Leech WebUI preferences tab
+
+---
+ src/webui/www/private/css/style.css           |  50 +++
+ .../private/images/preferences-antileech.svg  |   1 +
+ src/webui/www/private/views/preferences.html  | 355 +++++++++++++++++-
+ .../www/private/views/preferencesToolbar.html |   6 +
+ src/webui/www/translations/webui_zh_CN.ts     | 168 +++++++++
+ src/webui/www/webui.qrc                       |   1 +
+ 6 files changed, 580 insertions(+), 1 deletion(-)
+ create mode 100644 src/webui/www/private/images/preferences-antileech.svg
+
+diff --git a/src/webui/www/private/css/style.css b/src/webui/www/private/css/style.css
+index b8f8f56..0116073 100644
+--- a/src/webui/www/private/css/style.css
++++ b/src/webui/www/private/css/style.css
+@@ -920,3 +920,53 @@ td.statusBarSeparator {
+ .confirmWarning {
+     background-image: url("../images/help-about.svg");
+ }
++
++/* Anti-Leech tab */
++#AntiLeechTab .shieldRulesTable,
++#AntiLeechTab .shieldSubscriptionsTable {
++    border-collapse: collapse;
++    margin-bottom: 6px;
++    width: 100%;
++}
++
++#AntiLeechTab .shieldRulesTable th,
++#AntiLeechTab .shieldRulesTable td,
++#AntiLeechTab .shieldSubscriptionsTable th,
++#AntiLeechTab .shieldSubscriptionsTable td {
++    border: 1px solid var(--color-border-default);
++    padding: 3px 5px;
++    vertical-align: middle;
++}
++
++#AntiLeechTab .shieldRulesTable th,
++#AntiLeechTab .shieldSubscriptionsTable th {
++    background-color: var(--color-background-default);
++    text-align: left;
++}
++
++#AntiLeechTab .shieldRuleEnabledCol {
++    text-align: center;
++    width: 4em;
++}
++
++#AntiLeechTab .shieldRulePattern,
++#AntiLeechTab .shieldRuleComment,
++#AntiLeechTab .shieldSubscriptionUrl {
++    width: 100%;
++}
++
++#AntiLeechTab .shieldRuleActionCol {
++    text-align: center;
++    white-space: nowrap;
++    width: 1%;
++}
++
++#AntiLeechTab .shieldStatsTable td:first-child {
++    font-weight: bold;
++    padding-right: 12px;
++    white-space: nowrap;
++}
++
++#AntiLeechTab .shieldErrorText {
++    color: var(--color-text-red);
++}
+diff --git a/src/webui/www/private/images/preferences-antileech.svg b/src/webui/www/private/images/preferences-antileech.svg
+new file mode 100644
+index 0000000..624c9dd
+--- /dev/null
++++ b/src/webui/www/private/images/preferences-antileech.svg
+@@ -0,0 +1 @@
++<svg height="32" viewBox="0 0 32 32" width="32" xmlns="http://www.w3.org/2000/svg"><path d="m16 2.5-11 4.5v8.2c0 6.8 4.7 13.1 11 14.8 6.3-1.7 11-8 11-14.8v-8.2zm0 3.1 8 3.3v6.3c0 5.1-3.3 9.9-8 11.4-4.7-1.5-8-6.3-8-11.4v-6.3zm-3.8 8.9-1.8 1.8 4.2 4.2 7.2-7.2-1.8-1.8-5.4 5.4z" fill="#1e90ff"/></svg>
+diff --git a/src/webui/www/private/views/preferences.html b/src/webui/www/private/views/preferences.html
+index fdda5bb..87e7c93 100644
+--- a/src/webui/www/private/views/preferences.html
++++ b/src/webui/www/private/views/preferences.html
+@@ -961,6 +961,115 @@ QBT_TR((best choice if supported))QBT_TR[CONTEXT=OptionsDialog] QBT_TR(Default p
+     </fieldset>
+ </div>
+ 
++<div id="AntiLeechTab" class="PrefTab invisible">
++    <fieldset class="settings">
++        <legend>QBT_TR(General)QBT_TR[CONTEXT=OptionsDialog]</legend>
++        <div class="formRow" title="QBT_TR(When enabled, all anti-leech rules, IP subscriptions, unknown peer banning, and shadow ban ignore private torrents.)QBT_TR[CONTEXT=OptionsDialog]">
++            <input type="checkbox" id="shieldIgnorePrivateTorrents">
++            <label for="shieldIgnorePrivateTorrents">QBT_TR(Ignore private torrents)QBT_TR[CONTEXT=OptionsDialog]</label>
++        </div>
++        <div class="formRow" title="QBT_TR(Automatically disconnect peers that are missing a PeerID or client name.)QBT_TR[CONTEXT=OptionsDialog]">
++            <input type="checkbox" id="shieldBanUnknownPeers">
++            <label for="shieldBanUnknownPeers">QBT_TR(Ban unknown peers)QBT_TR[CONTEXT=OptionsDialog]</label>
++        </div>
++    </fieldset>
++
++    <fieldset class="settings">
++        <legend>QBT_TR(PeerID Rules)QBT_TR[CONTEXT=OptionsDialog]</legend>
++        <table id="shieldPeerIdRulesTable" class="shieldRulesTable">
++            <thead>
++                <tr>
++                    <th scope="col" class="shieldRuleEnabledCol">QBT_TR(Enabled)QBT_TR[CONTEXT=OptionsDialog]</th>
++                    <th scope="col">QBT_TR(Match Type)QBT_TR[CONTEXT=OptionsDialog]</th>
++                    <th scope="col">QBT_TR(Pattern)QBT_TR[CONTEXT=OptionsDialog]</th>
++                    <th scope="col">QBT_TR(Comment)QBT_TR[CONTEXT=OptionsDialog]</th>
++                    <th scope="col" class="shieldRuleActionCol">QBT_TR(Action)QBT_TR[CONTEXT=OptionsDialog]</th>
++                </tr>
++            </thead>
++            <tbody></tbody>
++        </table>
++        <button type="button" id="shieldAddPeerIdRuleButton">QBT_TR(Add rule)QBT_TR[CONTEXT=OptionsDialog]</button>
++    </fieldset>
++
++    <fieldset class="settings">
++        <legend>QBT_TR(Client Name Rules)QBT_TR[CONTEXT=OptionsDialog]</legend>
++        <table id="shieldClientNameRulesTable" class="shieldRulesTable">
++            <thead>
++                <tr>
++                    <th scope="col" class="shieldRuleEnabledCol">QBT_TR(Enabled)QBT_TR[CONTEXT=OptionsDialog]</th>
++                    <th scope="col">QBT_TR(Match Type)QBT_TR[CONTEXT=OptionsDialog]</th>
++                    <th scope="col">QBT_TR(Pattern)QBT_TR[CONTEXT=OptionsDialog]</th>
++                    <th scope="col">QBT_TR(Comment)QBT_TR[CONTEXT=OptionsDialog]</th>
++                    <th scope="col" class="shieldRuleActionCol">QBT_TR(Action)QBT_TR[CONTEXT=OptionsDialog]</th>
++                </tr>
++            </thead>
++            <tbody></tbody>
++        </table>
++        <button type="button" id="shieldAddClientNameRuleButton">QBT_TR(Add rule)QBT_TR[CONTEXT=OptionsDialog]</button>
++    </fieldset>
++
++    <fieldset class="settings">
++        <legend>QBT_TR(IP Filter Subscriptions)QBT_TR[CONTEXT=OptionsDialog]</legend>
++        <div class="formRow" style="margin-bottom: 6px;">
++            <label for="shieldIpUpdateInterval">QBT_TR(Update interval:)QBT_TR[CONTEXT=OptionsDialog]</label>
++            <input type="number" id="shieldIpUpdateInterval" min="0" max="10080" value="30" onchange="qBittorrent.Preferences.numberInputLimiter(this);" style="width: 6em;">&nbsp;&nbsp;QBT_TR(minutes (0 to disable))QBT_TR[CONTEXT=OptionsDialog]
++        </div>
++        <table id="shieldSubscriptionsTable" class="shieldSubscriptionsTable">
++            <thead>
++                <tr>
++                    <th scope="col">QBT_TR(Subscription URL)QBT_TR[CONTEXT=OptionsDialog]</th>
++                    <th scope="col" class="shieldRuleActionCol">QBT_TR(Action)QBT_TR[CONTEXT=OptionsDialog]</th>
++                </tr>
++            </thead>
++            <tbody></tbody>
++        </table>
++        <button type="button" id="shieldAddSubscriptionButton">QBT_TR(Add URL)QBT_TR[CONTEXT=OptionsDialog]</button>
++    </fieldset>
++
++    <fieldset class="settings">
++        <legend>QBT_TR(Shadow Ban)QBT_TR[CONTEXT=OptionsDialog]</legend>
++        <div class="formRow" style="margin-bottom: 4px;">
++            <input type="checkbox" id="shieldShadowBanEnabled">
++            <label for="shieldShadowBanEnabled">QBT_TR(Enable Shadow Ban)QBT_TR[CONTEXT=OptionsDialog]</label>
++        </div>
++        <div class="formRow">
++            <label id="shieldShadowBannedIpsLabel" for="shieldShadowBannedIps">QBT_TR(Shadow banned IP addresses (one per line):)QBT_TR[CONTEXT=OptionsDialog]</label>
++        </div>
++        <textarea id="shieldShadowBannedIps" rows="5" cols="70" aria-labelledby="shieldShadowBannedIpsLabel"></textarea>
++    </fieldset>
++
++    <fieldset class="settings">
++        <legend>QBT_TR(Session Statistics)QBT_TR[CONTEXT=OptionsDialog]</legend>
++        <table class="shieldStatsTable">
++            <tbody>
++                <tr>
++                    <td>QBT_TR(Rejected peers:)QBT_TR[CONTEXT=OptionsDialog]</td>
++                    <td id="shieldStatRejectedPeers">0</td>
++                </tr>
++                <tr>
++                    <td>QBT_TR(Loaded IP ranges:)QBT_TR[CONTEXT=OptionsDialog]</td>
++                    <td id="shieldStatIpRanges">0</td>
++                </tr>
++                <tr>
++                    <td>QBT_TR(Subscription update status:)QBT_TR[CONTEXT=OptionsDialog]</td>
++                    <td id="shieldStatUpdating">QBT_TR(Idle)QBT_TR[CONTEXT=OptionsDialog]</td>
++                </tr>
++                <tr>
++                    <td>QBT_TR(Last subscription update:)QBT_TR[CONTEXT=OptionsDialog]</td>
++                    <td id="shieldStatLastUpdate">QBT_TR(Never)QBT_TR[CONTEXT=OptionsDialog]</td>
++                </tr>
++                <tr>
++                    <td>QBT_TR(Last error:)QBT_TR[CONTEXT=OptionsDialog]</td>
++                    <td id="shieldStatLastError">QBT_TR(None)QBT_TR[CONTEXT=OptionsDialog]</td>
++                </tr>
++            </tbody>
++        </table>
++        <div class="formRow" style="margin-top: 6px;">
++            <button type="button" id="shieldRefreshStatsButton">QBT_TR(Refresh)QBT_TR[CONTEXT=OptionsDialog]</button>
++        </div>
++    </fieldset>
++</div>
++
+ <div id="RSSTab" class="PrefTab invisible">
+     <fieldset class="settings">
+         <legend>QBT_TR(RSS Reader)QBT_TR[CONTEXT=OptionsDialog]</legend>
+@@ -2364,6 +2473,202 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+             document.getElementById("addTrackersURL").disabled = !isAddTrackersFromURLEnabled;
+         };
+ 
++        // Anti-Leech tab
++        const shieldMatchTypes = [
++            ["startswith", "QBT_TR(Starts with)QBT_TR[CONTEXT=OptionsDialog]"],
++            ["endswith", "QBT_TR(Ends with)QBT_TR[CONTEXT=OptionsDialog]"],
++            ["contains", "QBT_TR(Contains)QBT_TR[CONTEXT=OptionsDialog]"],
++            ["equals", "QBT_TR(Equals)QBT_TR[CONTEXT=OptionsDialog]"],
++            ["regex", "QBT_TR(Regular expression)QBT_TR[CONTEXT=OptionsDialog]"]
++        ];
++
++        const addShieldRuleRow = (tableId, rule = {}) => {
++            const tbody = document.querySelector(`#${tableId} tbody`);
++            const tr = document.createElement("tr");
++
++            const enabledCell = document.createElement("td");
++            enabledCell.className = "shieldRuleEnabledCol";
++            const enabledCheckbox = document.createElement("input");
++            enabledCheckbox.type = "checkbox";
++            enabledCheckbox.className = "shieldRuleEnabled";
++            enabledCheckbox.checked = (rule.enabled !== false);
++            enabledCell.appendChild(enabledCheckbox);
++
++            const matchTypeCell = document.createElement("td");
++            const matchTypeSelect = document.createElement("select");
++            matchTypeSelect.className = "shieldRuleMatchType";
++            for (const [value, label] of shieldMatchTypes)
++                matchTypeSelect.options.add(new Option(label, value));
++            const requestedType = (typeof rule.matchType === "string") ? rule.matchType : "startswith";
++            matchTypeSelect.value = shieldMatchTypes.some(([value]) => value === requestedType) ? requestedType : "startswith";
++            matchTypeCell.appendChild(matchTypeSelect);
++
++            const patternCell = document.createElement("td");
++            const patternInput = document.createElement("input");
++            patternInput.type = "text";
++            patternInput.className = "shieldRulePattern";
++            patternInput.placeholder = "QBT_TR(Pattern)QBT_TR[CONTEXT=OptionsDialog]";
++            patternInput.value = (typeof rule.pattern === "string") ? rule.pattern : "";
++            patternCell.appendChild(patternInput);
++
++            const commentCell = document.createElement("td");
++            const commentInput = document.createElement("input");
++            commentInput.type = "text";
++            commentInput.className = "shieldRuleComment";
++            commentInput.placeholder = "QBT_TR(Comment)QBT_TR[CONTEXT=OptionsDialog]";
++            commentInput.value = (typeof rule.comment === "string") ? rule.comment : "";
++            commentCell.appendChild(commentInput);
++
++            const actionCell = document.createElement("td");
++            actionCell.className = "shieldRuleActionCol";
++            const deleteBtn = document.createElement("button");
++            deleteBtn.type = "button";
++            deleteBtn.textContent = "QBT_TR(Delete)QBT_TR[CONTEXT=OptionsDialog]";
++            deleteBtn.addEventListener("click", () => {
++                tr.remove();
++            });
++            actionCell.appendChild(deleteBtn);
++
++            tr.append(enabledCell, matchTypeCell, patternCell, commentCell, actionCell);
++            tbody.appendChild(tr);
++        };
++
++        const renderShieldRules = (tableId, rules) => {
++            const tbody = document.querySelector(`#${tableId} tbody`);
++            tbody.replaceChildren();
++            if (!Array.isArray(rules))
++                return;
++            for (const rule of rules) {
++                if (rule && (typeof rule === "object"))
++                    addShieldRuleRow(tableId, rule);
++            }
++        };
++
++        const collectShieldRules = (tableId, emptyPatternError) => {
++            const rules = [];
++            const rows = document.querySelectorAll(`#${tableId} tbody tr`);
++            for (const row of rows) {
++                const enabled = row.querySelector(".shieldRuleEnabled").checked;
++                const matchType = row.querySelector(".shieldRuleMatchType").value;
++                const pattern = row.querySelector(".shieldRulePattern").value;
++                const comment = row.querySelector(".shieldRuleComment").value;
++
++                // Skip untouched placeholder rows where both pattern and comment are empty.
++                if ((pattern.length === 0) && (comment.length === 0))
++                    continue;
++                if (pattern.length === 0) {
++                    alert(emptyPatternError);
++                    return null;
++                }
++
++                rules.push({
++                    matchType: matchType,
++                    pattern: pattern,
++                    enabled: enabled,
++                    comment: comment
++                });
++            }
++            return rules;
++        };
++
++        const addShieldSubscriptionRow = (url = "") => {
++            const tbody = document.querySelector("#shieldSubscriptionsTable tbody");
++            const tr = document.createElement("tr");
++
++            const urlCell = document.createElement("td");
++            const urlInput = document.createElement("input");
++            urlInput.type = "text";
++            urlInput.className = "shieldSubscriptionUrl";
++            urlInput.placeholder = "https://...";
++            urlInput.value = (typeof url === "string") ? url : "";
++            urlCell.appendChild(urlInput);
++
++            const actionCell = document.createElement("td");
++            actionCell.className = "shieldRuleActionCol";
++            const deleteBtn = document.createElement("button");
++            deleteBtn.type = "button";
++            deleteBtn.textContent = "QBT_TR(Delete)QBT_TR[CONTEXT=OptionsDialog]";
++            deleteBtn.addEventListener("click", () => {
++                tr.remove();
++            });
++            actionCell.appendChild(deleteBtn);
++
++            tr.append(urlCell, actionCell);
++            tbody.appendChild(tr);
++        };
++
++        const renderShieldSubscriptions = (urls) => {
++            const tbody = document.querySelector("#shieldSubscriptionsTable tbody");
++            tbody.replaceChildren();
++            if (!Array.isArray(urls))
++                return;
++            for (const url of urls) {
++                if (typeof url === "string")
++                    addShieldSubscriptionRow(url);
++            }
++        };
++
++        const collectShieldSubscriptions = () => {
++            const urls = [];
++            const inputs = document.querySelectorAll("#shieldSubscriptionsTable tbody .shieldSubscriptionUrl");
++            for (const input of inputs) {
++                const url = input.value.trim();
++                if (url.length > 0)
++                    urls.push(url);
++            }
++            return urls;
++        };
++
++        const updateShieldStatistics = (stats, rejectedPeersFallback) => {
++            const statsObj = (stats && (typeof stats === "object")) ? stats : {};
++            const rejectedPeers = statsObj.rejected_peers ?? rejectedPeersFallback ?? 0;
++            const ipRanges = statsObj.ip_ranges ?? 0;
++            const updating = Boolean(statsObj.updating);
++            const lastUpdate = (typeof statsObj.last_update === "string") ? statsObj.last_update : "";
++            const lastError = (typeof statsObj.last_error === "string") ? statsObj.last_error : "";
++
++            document.getElementById("shieldStatRejectedPeers").textContent = String(rejectedPeers);
++            document.getElementById("shieldStatIpRanges").textContent = String(ipRanges);
++            document.getElementById("shieldStatUpdating").textContent = updating
++                ? "QBT_TR(Updating...)QBT_TR[CONTEXT=OptionsDialog]"
++                : "QBT_TR(Idle)QBT_TR[CONTEXT=OptionsDialog]";
++            document.getElementById("shieldStatLastUpdate").textContent = (lastUpdate.length > 0)
++                ? lastUpdate
++                : "QBT_TR(Never)QBT_TR[CONTEXT=OptionsDialog]";
++
++            const lastErrorEl = document.getElementById("shieldStatLastError");
++            if (lastError.length > 0) {
++                lastErrorEl.textContent = lastError;
++                lastErrorEl.classList.add("shieldErrorText");
++            }
++            else {
++                lastErrorEl.textContent = "QBT_TR(None)QBT_TR[CONTEXT=OptionsDialog]";
++                lastErrorEl.classList.remove("shieldErrorText");
++            }
++        };
++
++        const refreshShieldStatistics = () => {
++            const button = document.getElementById("shieldRefreshStatsButton");
++            button.disabled = true;
++            fetch("api/v2/app/preferences", {
++                    method: "GET",
++                    cache: "no-store"
++                })
++                .then(async (response) => {
++                    if (!response.ok)
++                        throw new Error(`HTTP ${response.status}`);
++                    const pref = await response.json();
++                    updateShieldStatistics(pref.shield_statistics, pref.shield_rejected_peers);
++                })
++                .catch((error) => {
++                    console.error(error);
++                    alert("QBT_TR(Unable to refresh anti-leech statistics.)QBT_TR[CONTEXT=OptionsDialog]");
++                })
++                .finally(() => {
++                    button.disabled = false;
++                });
++        };
++
+         // WebUI tab
+         const updateHttpsSettings = () => {
+             const isUseHttpsEnabled = document.getElementById("use_https_checkbox").checked;
+@@ -2826,6 +3131,19 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+                     updateAddTrackersEnabled();
+                     updateAddTrackersFromURLEnabled();
+ 
++                    // Anti-Leech tab
++                    document.getElementById("shieldIgnorePrivateTorrents").checked = (pref.shield_ignore_private_torrents ?? true);
++                    document.getElementById("shieldBanUnknownPeers").checked = (pref.shield_ban_unknown_peers ?? false);
++                    renderShieldRules("shieldPeerIdRulesTable", pref.shield_peer_id_rules);
++                    renderShieldRules("shieldClientNameRulesTable", pref.shield_client_name_rules);
++                    document.getElementById("shieldIpUpdateInterval").value = Number(pref.shield_ip_update_interval ?? 30);
++                    renderShieldSubscriptions(pref.shield_ip_subscriptions);
++                    document.getElementById("shieldShadowBanEnabled").checked = (pref.shield_shadow_ban_enabled ?? false);
++                    document.getElementById("shieldShadowBannedIps").value = Array.isArray(pref.shield_shadow_banned_ips)
++                        ? pref.shield_shadow_banned_ips.join("\n")
++                        : "";
++                    updateShieldStatistics(pref.shield_statistics, pref.shield_rejected_peers);
++
+                     // RSS Tab
+                     document.getElementById("enable_fetching_rss_feeds_checkbox").checked = pref.rss_processing_enabled;
+                     document.getElementById("feed_refresh_interval").value = pref.rss_refresh_interval;
+@@ -3305,6 +3623,35 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+             settings["add_trackers_from_url_enabled"] = document.getElementById("addTrackersFromURLCheckbox").checked;
+             settings["add_trackers_url"] = document.getElementById("addTrackersURL").value;
+ 
++            // Anti-Leech tab
++            settings["shield_ignore_private_torrents"] = document.getElementById("shieldIgnorePrivateTorrents").checked;
++            settings["shield_ban_unknown_peers"] = document.getElementById("shieldBanUnknownPeers").checked;
++
++            const peerIdRules = collectShieldRules("shieldPeerIdRulesTable", "QBT_TR(PeerID rule pattern cannot be empty.)QBT_TR[CONTEXT=OptionsDialog]");
++            if (peerIdRules === null)
++                return;
++            settings["shield_peer_id_rules"] = peerIdRules;
++
++            const clientNameRules = collectShieldRules("shieldClientNameRulesTable", "QBT_TR(Client Name rule pattern cannot be empty.)QBT_TR[CONTEXT=OptionsDialog]");
++            if (clientNameRules === null)
++                return;
++            settings["shield_client_name_rules"] = clientNameRules;
++
++            const ipUpdateIntervalRaw = document.getElementById("shieldIpUpdateInterval").value.trim();
++            const ipUpdateInterval = Number(ipUpdateIntervalRaw);
++            if ((ipUpdateIntervalRaw.length === 0) || !Number.isInteger(ipUpdateInterval) || (ipUpdateInterval < 0) || (ipUpdateInterval > 10080)) {
++                alert("QBT_TR(IP subscription update interval must be an integer between 0 and 10080.)QBT_TR[CONTEXT=OptionsDialog]");
++                return;
++            }
++            settings["shield_ip_update_interval"] = ipUpdateInterval;
++            settings["shield_ip_subscriptions"] = collectShieldSubscriptions();
++
++            settings["shield_shadow_ban_enabled"] = document.getElementById("shieldShadowBanEnabled").checked;
++            settings["shield_shadow_banned_ips"] = document.getElementById("shieldShadowBannedIps").value
++                .split(/\r?\n/)
++                .map((line) => line.trim())
++                .filter((line) => line.length > 0);
++
+             // RSS Tab
+             settings["rss_processing_enabled"] = document.getElementById("enable_fetching_rss_feeds_checkbox").checked;
+             settings["rss_refresh_interval"] = Number(document.getElementById("feed_refresh_interval").value);
+@@ -3553,7 +3900,9 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+                 }
+                 else {
+                     // keep window open so user can reattempt saving
+-                    if (error.name === "ServerError")
++                    const rejected = results.find((result) => result.status === "rejected");
++                    const error = rejected?.reason;
++                    if (error?.name === "ServerError")
+                         alert(`QBT_TR(Error:)QBT_TR[CONTEXT=HttpServer] ${error.message}`);
+                     else
+                         alert("QBT_TR(Unable to save preferences, qBittorrent is probably unreachable.)QBT_TR[CONTEXT=HttpServer]");
+@@ -3612,6 +3961,10 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+             });
+ 
+             document.getElementById("deleteTorrentFileAfterCheckbox").addEventListener("change", (e) => { updateDeleteCancelledTorrentEnabled(); });
++            document.getElementById("shieldAddPeerIdRuleButton").addEventListener("click", () => { addShieldRuleRow("shieldPeerIdRulesTable"); });
++            document.getElementById("shieldAddClientNameRuleButton").addEventListener("click", () => { addShieldRuleRow("shieldClientNameRulesTable"); });
++            document.getElementById("shieldAddSubscriptionButton").addEventListener("click", () => { addShieldSubscriptionRow(); });
++            document.getElementById("shieldRefreshStatsButton").addEventListener("click", () => { refreshShieldStatistics(); });
+ 
+             loadPreferences();
+ 
+diff --git a/src/webui/www/private/views/preferencesToolbar.html b/src/webui/www/private/views/preferencesToolbar.html
+index da9dbd3..3981454 100644
+--- a/src/webui/www/private/views/preferencesToolbar.html
++++ b/src/webui/www/private/views/preferencesToolbar.html
+@@ -25,6 +25,9 @@
+         <li id="PrefAdvancedLink">
+             <a><img alt="QBT_TR(Advanced)QBT_TR[CONTEXT=OptionsDialog]" src="images/preferences-advanced.svg" width="16" height="16">QBT_TR(Advanced)QBT_TR[CONTEXT=OptionsDialog]</a>
+         </li>
++        <li id="PrefAntiLeechLink">
++            <a><img alt="QBT_TR(Anti-Leech)QBT_TR[CONTEXT=OptionsDialog]" src="images/preferences-antileech.svg" width="16" height="16">QBT_TR(Anti-Leech)QBT_TR[CONTEXT=OptionsDialog]</a>
++        </li>
+     </menu>
+     <div class="clear"></div>
+ </div>
+@@ -55,6 +58,9 @@
+         document.getElementById("PrefBittorrentLink").addEventListener("click", (e) => {
+             showTab(document.getElementById("BittorrentTab"));
+         });
++        document.getElementById("PrefAntiLeechLink").addEventListener("click", (e) => {
++            showTab(document.getElementById("AntiLeechTab"));
++        });
+         document.getElementById("PrefRSSLink").addEventListener("click", (e) => {
+             showTab(document.getElementById("RSSTab"));
+         });
+diff --git a/src/webui/www/translations/webui_zh_CN.ts b/src/webui/www/translations/webui_zh_CN.ts
+index 0ca2012..70be412 100644
+--- a/src/webui/www/translations/webui_zh_CN.ts
++++ b/src/webui/www/translations/webui_zh_CN.ts
+@@ -930,6 +930,174 @@ The piece hash will be checked when it is requested for the first time by a peer
+         <source>BitTorrent</source>
+         <translation>BitTorrent</translation>
+     </message>
++    <message>
++        <source>Anti-Leech</source>
++        <translation>反吸血</translation>
++    </message>
++    <message>
++        <source>General</source>
++        <translation>常规</translation>
++    </message>
++    <message>
++        <source>Ignore private torrents</source>
++        <translation>忽略私有种子</translation>
++    </message>
++    <message>
++        <source>When enabled, all anti-leech rules, IP subscriptions, unknown peer banning, and shadow ban ignore private torrents.</source>
++        <translation>启用后，所有反吸血规则、IP 订阅、封禁未知 Peer 和 Shadow Ban 都将忽略私有种子。</translation>
++    </message>
++    <message>
++        <source>Ban unknown peers</source>
++        <translation>封禁未知 Peer</translation>
++    </message>
++    <message>
++        <source>Automatically disconnect peers that are missing a PeerID or client name.</source>
++        <translation>自动断开缺少 PeerID 或客户端名称的 Peer 连接。</translation>
++    </message>
++    <message>
++        <source>PeerID Rules</source>
++        <translation>PeerID 规则</translation>
++    </message>
++    <message>
++        <source>Client Name Rules</source>
++        <translation>客户端名称规则</translation>
++    </message>
++    <message>
++        <source>Enabled</source>
++        <translation>启用</translation>
++    </message>
++    <message>
++        <source>Match Type</source>
++        <translation>匹配方式</translation>
++    </message>
++    <message>
++        <source>Pattern</source>
++        <translation>匹配模式</translation>
++    </message>
++    <message>
++        <source>Comment</source>
++        <translation>备注</translation>
++    </message>
++    <message>
++        <source>Action</source>
++        <translation>操作</translation>
++    </message>
++    <message>
++        <source>Delete</source>
++        <translation>删除</translation>
++    </message>
++    <message>
++        <source>Add rule</source>
++        <translation>添加规则</translation>
++    </message>
++    <message>
++        <source>Starts with</source>
++        <translation>开头匹配</translation>
++    </message>
++    <message>
++        <source>Ends with</source>
++        <translation>结尾匹配</translation>
++    </message>
++    <message>
++        <source>Contains</source>
++        <translation>包含</translation>
++    </message>
++    <message>
++        <source>Equals</source>
++        <translation>精确匹配</translation>
++    </message>
++    <message>
++        <source>Regular expression</source>
++        <translation>正则表达式</translation>
++    </message>
++    <message>
++        <source>PeerID rule pattern cannot be empty.</source>
++        <translation>PeerID 规则的匹配模式不能为空。</translation>
++    </message>
++    <message>
++        <source>Client Name rule pattern cannot be empty.</source>
++        <translation>客户端名称规则的匹配模式不能为空。</translation>
++    </message>
++    <message>
++        <source>IP Filter Subscriptions</source>
++        <translation>订阅 IP 过滤器</translation>
++    </message>
++    <message>
++        <source>Update interval:</source>
++        <translation>更新间隔：</translation>
++    </message>
++    <message>
++        <source>minutes (0 to disable)</source>
++        <translation>分钟（0 表示禁用）</translation>
++    </message>
++    <message>
++        <source>IP subscription update interval must be an integer between 0 and 10080.</source>
++        <translation>IP 订阅更新间隔必须是 0 到 10080 之间的整数。</translation>
++    </message>
++    <message>
++        <source>Subscription URL</source>
++        <translation>订阅地址</translation>
++    </message>
++    <message>
++        <source>Add URL</source>
++        <translation>添加地址</translation>
++    </message>
++    <message>
++        <source>Shadow Ban</source>
++        <translation>Shadow Ban</translation>
++    </message>
++    <message>
++        <source>Enable Shadow Ban</source>
++        <translation>启用 Shadow Ban</translation>
++    </message>
++    <message>
++        <source>Shadow banned IP addresses (one per line):</source>
++        <translation>Shadow Ban IP 地址列表（每行一个）：</translation>
++    </message>
++    <message>
++        <source>Session Statistics</source>
++        <translation>会话统计</translation>
++    </message>
++    <message>
++        <source>Rejected peers:</source>
++        <translation>已拒绝 Peer 数：</translation>
++    </message>
++    <message>
++        <source>Loaded IP ranges:</source>
++        <translation>已加载 IP 段数：</translation>
++    </message>
++    <message>
++        <source>Subscription update status:</source>
++        <translation>订阅更新状态：</translation>
++    </message>
++    <message>
++        <source>Updating...</source>
++        <translation>更新中...</translation>
++    </message>
++    <message>
++        <source>Idle</source>
++        <translation>空闲</translation>
++    </message>
++    <message>
++        <source>Last subscription update:</source>
++        <translation>上次订阅更新：</translation>
++    </message>
++    <message>
++        <source>Never</source>
++        <translation>从未</translation>
++    </message>
++    <message>
++        <source>Last error:</source>
++        <translation>上次错误：</translation>
++    </message>
++    <message>
++        <source>Refresh</source>
++        <translation>刷新</translation>
++    </message>
++    <message>
++        <source>Unable to refresh anti-leech statistics.</source>
++        <translation>无法刷新反吸血统计信息。</translation>
++    </message>
+     <message>
+         <source>Email notification upon download completion</source>
+         <translation>下载完成时发送电子邮件通知</translation>
+diff --git a/src/webui/www/webui.qrc b/src/webui/www/webui.qrc
+index 07a79da..c8459a1 100644
+--- a/src/webui/www/webui.qrc
++++ b/src/webui/www/webui.qrc
+@@ -344,6 +344,7 @@
+         <file>private/images/peers.svg</file>
+         <file>private/images/plugins.svg</file>
+         <file>private/images/preferences-advanced.svg</file>
++        <file>private/images/preferences-antileech.svg</file>
+         <file>private/images/preferences-bittorrent.svg</file>
+         <file>private/images/preferences-desktop.svg</file>
+         <file>private/images/preferences-webui.svg</file>

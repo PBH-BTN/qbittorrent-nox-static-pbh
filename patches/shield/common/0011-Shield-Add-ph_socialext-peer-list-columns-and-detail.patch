@@ -1,0 +1,515 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Thu, 10 Dec 2026 20:57:30 +0800
+Subject: [PATCH] Shield: Add ph_socialext peer list columns and details modal
+
+---
+ src/webui/www/private/css/style.css           |  95 ++++++++++++
+ src/webui/www/private/scripts/dynamicTable.js | 139 +++++++++++++++++
+ .../www/private/views/socialExtDetails.html   | 140 ++++++++++++++++++
+ src/webui/www/translations/webui_zh_CN.ts     |  47 ++++++
+ src/webui/www/webui.qrc                       |   1 +
+ 5 files changed, 422 insertions(+)
+ create mode 100644 src/webui/www/private/views/socialExtDetails.html
+
+diff --git a/src/webui/www/private/css/style.css b/src/webui/www/private/css/style.css
+index 0116073..e470c29 100644
+--- a/src/webui/www/private/css/style.css
++++ b/src/webui/www/private/css/style.css
+@@ -970,3 +970,98 @@ td.statusBarSeparator {
+ #AntiLeechTab .shieldErrorText {
+     color: var(--color-text-red);
+ }
++
++/* SocialExt peer list & details modal */
++.socialExtDetailsBtn {
++    align-items: center;
++    background: transparent;
++    border: none;
++    display: inline-flex;
++    height: 16px;
++    justify-content: center;
++    margin: 0;
++    padding: 0 4px;
++    vertical-align: middle;
++}
++
++#torrentPeersTableDiv td:has(> .socialExtDetailsBtn) {
++    text-align: center;
++}
++
++#socialExtDetailsDialogContent {
++    display: flex;
++    flex-direction: column;
++    gap: 8px;
++}
++
++#socialExtDetailsDialogContent .socialExtPeerHeader {
++    overflow-wrap: anywhere;
++}
++
++#socialExtDetailsDialogContent .socialExtSection {
++    margin: 0;
++    padding: 6px 8px;
++}
++
++#socialExtDetailsDialogContent .socialExtRecognizedTable {
++    border-collapse: collapse;
++    width: 100%;
++}
++
++#socialExtDetailsDialogContent .socialExtRecognizedTable th,
++#socialExtDetailsDialogContent .socialExtRecognizedTable td {
++    border-bottom: 1px solid var(--color-border-default);
++    padding: 4px 6px;
++    text-align: left;
++    vertical-align: top;
++}
++
++#socialExtDetailsDialogContent .socialExtRecognizedTable tr:last-child th,
++#socialExtDetailsDialogContent .socialExtRecognizedTable tr:last-child td {
++    border-bottom: none;
++}
++
++#socialExtDetailsDialogContent .socialExtRecognizedTable th {
++    font-weight: bold;
++    white-space: nowrap;
++    width: 1%;
++}
++
++#socialExtDetailsDialogContent .socialExtValue {
++    overflow-wrap: anywhere;
++    user-select: text;
++    white-space: pre-wrap;
++}
++
++#socialExtDetailsDialogContent .socialExtUnknownItem + .socialExtUnknownItem {
++    margin-top: 8px;
++}
++
++#socialExtDetailsDialogContent .socialExtUnknownType {
++    font-weight: bold;
++    margin-bottom: 4px;
++    overflow-wrap: anywhere;
++}
++
++#socialExtDetailsDialogContent .socialExtRawJson {
++    background-color: var(--color-background-default);
++    border: 1px solid var(--color-border-default);
++    border-radius: 3px;
++    font-family: monospace;
++    font-size: 11px;
++    max-height: 220px;
++    overflow: auto;
++    overflow-wrap: anywhere;
++    padding: 6px 8px;
++    user-select: text;
++    white-space: pre-wrap;
++}
++
++#socialExtDetailsDialogContent .socialExtEmpty {
++    color: var(--color-text-disabled);
++}
++
++.socialExtDialogButtons {
++    margin-top: 10px;
++    text-align: right;
++}
+diff --git a/src/webui/www/private/scripts/dynamicTable.js b/src/webui/www/private/scripts/dynamicTable.js
+index 02e9fe7..fedd8ff 100644
+--- a/src/webui/www/private/scripts/dynamicTable.js
++++ b/src/webui/www/private/scripts/dynamicTable.js
+@@ -54,9 +54,47 @@ window.qBittorrent.DynamicTable ??= (() => {
+             RssDownloaderArticlesTable: RssDownloaderArticlesTable,
+             TorrentWebseedsTable: TorrentWebseedsTable,
+             TorrentCreationTasksTable: TorrentCreationTasksTable,
++            parseSocialExtInfo: parseSocialExtInfo,
+         };
+     };
+ 
++    const isPlainObject = (value) => (value !== null) && (typeof value === "object") && !Array.isArray(value);
++
++    const parseSocialExtInfo = (info) => {
++        const result = {
++            emails: [],
++            names: [],
++            unknown: []
++        };
++
++        if (!isPlainObject(info))
++            return result;
++
++        if (!Array.isArray(info.p)) {
++            result.unknown.push(info);
++            return result;
++        }
++
++        for (const entry of info.p) {
++            if (!isPlainObject(entry)) {
++                result.unknown.push(entry);
++                continue;
++            }
++
++            if ((entry.t === "email") && isPlainObject(entry.i) && (typeof entry.i.addresses === "string")) {
++                result.emails.push(entry.i.addresses);
++            }
++            else if ((entry.t === "name") && isPlainObject(entry.i) && (typeof entry.i.name === "string")) {
++                result.names.push(entry.i.name);
++            }
++            else {
++                result.unknown.push(entry);
++            }
++        }
++
++        return result;
++    };
++
+     const compareNumbers = (val1, val2) => {
+         if (val1 < val2)
+             return -1;
+@@ -1910,14 +1948,46 @@ window.qBittorrent.DynamicTable ??= (() => {
+             this.newColumn("relevance", "", "QBT_TR(Relevance)QBT_TR[CONTEXT=PeerListWidget]", 30, true);
+             this.newColumn("contribution", "", "QBT_TR(Contribution)QBT_TR[CONTEXT=PeerListWidget]", 30, true);
+             this.newColumn("files", "", "QBT_TR(Files)QBT_TR[CONTEXT=PeerListWidget]", 100, true);
++            this.newColumn("socialext_email", "", "QBT_TR(Email)QBT_TR[CONTEXT=PeerListWidget]", 150, true);
++            this.newColumn("socialext_name", "", "QBT_TR(Social Name)QBT_TR[CONTEXT=PeerListWidget]", 120, true);
++            this.newColumn("socialext_unknown", "", "QBT_TR(Extensions)QBT_TR[CONTEXT=PeerListWidget]", 60, true);
+ 
+             this.columns["country"].dataProperties.push("country_code");
+             this.columns["ip"].dataProperties.push("host_name");
+             this.columns["flags"].dataProperties.push("flags_desc");
++            this.columns["socialext_email"].dataProperties = ["ext_se_socialext_info", "rowId"];
++            this.columns["socialext_name"].dataProperties = ["ext_se_socialext_info", "rowId"];
++            this.columns["socialext_unknown"].dataProperties = ["ext_se_socialext_info", "rowId"];
+             this.initColumnsFunctions();
+         }
+ 
++        openSocialExtDetails(row) {
++            if (!row?.full_data)
++                return;
++
++            const hostName = row.full_data.host_name;
++            const peerAddress = row.rowId ?? row.full_data.ip ?? "";
++            const peerLabel = (hostName?.length > 0) ? `${hostName} (${peerAddress})` : `${peerAddress}`;
++
++            new MochaUI.Modal({
++                ...window.qBittorrent.Dialog.baseModalOptions,
++                id: "socialExtDetailsDialog",
++                title: "QBT_TR(Peer Extension Details)QBT_TR[CONTEXT=SocialExtDetailsDialog]",
++                width: window.qBittorrent.Dialog.limitWidthToViewport(560),
++                height: window.qBittorrent.Dialog.limitHeightToViewport(420),
++                data: {
++                    peerLabel: peerLabel,
++                    socialExtInfo: row.full_data.ext_se_socialext_info
++                },
++                contentURL: "views/socialExtDetails.html?v=${CACHEID}",
++                onContentLoaded: (w) => {
++                    MochaUI.centerWindow(w);
++                }
++            });
++        }
++
+         initColumnsFunctions() {
++            const table = this;
+             const displayProgress = function(td, row) {
+                 const progress = this.getRowValue(row);
+                 const progressFormatted = `${window.qBittorrent.Misc.toFixedPointString((progress * 100), 1)}%`;
+@@ -2002,6 +2072,75 @@ window.qBittorrent.DynamicTable ??= (() => {
+                 td.title = value;
+             };
+ 
++            // socialext_email
++            this.columns["socialext_email"].updateTd = function(td, row) {
++                const { emails } = parseSocialExtInfo(this.getRowValue(row, 0));
++                const displayValue = emails.filter(v => v.length > 0).join(", ");
++                td.textContent = displayValue;
++                td.title = displayValue;
++            };
++            this.columns["socialext_email"].compareRows = function(row1, row2) {
++                const val1 = parseSocialExtInfo(this.getRowValue(row1, 0)).emails.filter(v => v.length > 0).join(", ");
++                const val2 = parseSocialExtInfo(this.getRowValue(row2, 0)).emails.filter(v => v.length > 0).join(", ");
++                return window.qBittorrent.Misc.naturalSortCollator.compare(val1, val2);
++            };
++
++            // socialext_name
++            this.columns["socialext_name"].updateTd = function(td, row) {
++                const { names } = parseSocialExtInfo(this.getRowValue(row, 0));
++                const displayValue = names.filter(v => v.length > 0).join(", ");
++                td.textContent = displayValue;
++                td.title = displayValue;
++            };
++            this.columns["socialext_name"].compareRows = function(row1, row2) {
++                const val1 = parseSocialExtInfo(this.getRowValue(row1, 0)).names.filter(v => v.length > 0).join(", ");
++                const val2 = parseSocialExtInfo(this.getRowValue(row2, 0)).names.filter(v => v.length > 0).join(", ");
++                return window.qBittorrent.Misc.naturalSortCollator.compare(val1, val2);
++            };
++
++            // socialext_unknown
++            this.columns["socialext_unknown"].updateTd = function(td, row) {
++                const { unknown } = parseSocialExtInfo(this.getRowValue(row, 0));
++                if (unknown.length === 0) {
++                    if (td.firstElementChild !== null)
++                        td.replaceChildren();
++                    td.title = "";
++                    return;
++                }
++
++                const tooltip = "QBT_TR(View extension details (%1))QBT_TR[CONTEXT=PeerListWidget]".replace("%1", unknown.length);
++                let button = td.firstElementChild;
++                if ((button === null) || !button.classList.contains("socialExtDetailsBtn")) {
++                    button = document.createElement("button");
++                    button.type = "button";
++                    button.className = "socialExtDetailsBtn";
++
++                    const img = document.createElement("img");
++                    img.src = "images/plugins.svg";
++                    img.alt = "";
++                    img.width = 14;
++                    img.height = 14;
++                    button.append(img);
++
++                    button.addEventListener("click", (e) => {
++                        e.stopPropagation();
++                        const tr = button.closest("tr");
++                        const currentRow = tr ? table.getRow(tr.rowId) : undefined;
++                        if (currentRow)
++                            table.openSocialExtDetails(currentRow);
++                    });
++                    td.replaceChildren(button);
++                }
++                button.title = tooltip;
++                button.setAttribute("aria-label", tooltip);
++                td.title = tooltip;
++            };
++            this.columns["socialext_unknown"].compareRows = function(row1, row2) {
++                const count1 = parseSocialExtInfo(this.getRowValue(row1, 0)).unknown.length;
++                const count2 = parseSocialExtInfo(this.getRowValue(row2, 0)).unknown.length;
++                return compareNumbers(count1, count2);
++            };
++
+         }
+     }
+ 
+diff --git a/src/webui/www/private/views/socialExtDetails.html b/src/webui/www/private/views/socialExtDetails.html
+new file mode 100644
+index 0000000..a807a23
+--- /dev/null
++++ b/src/webui/www/private/views/socialExtDetails.html
+@@ -0,0 +1,140 @@
++<div id="socialExtDetailsDialogContent">
++    <div id="socialExtPeerHeader" class="socialExtPeerHeader"></div>
++    <fieldset class="socialExtSection">
++        <legend><b>QBT_TR(Recognized Providers)QBT_TR[CONTEXT=SocialExtDetailsDialog]</b></legend>
++        <div id="socialExtRecognizedList" class="socialExtList"></div>
++    </fieldset>
++    <fieldset class="socialExtSection">
++        <legend><b>QBT_TR(Unrecognized Providers)QBT_TR[CONTEXT=SocialExtDetailsDialog]</b></legend>
++        <div id="socialExtUnknownList" class="socialExtList"></div>
++    </fieldset>
++</div>
++<div class="socialExtDialogButtons">
++    <input type="button" value="QBT_TR(Close)QBT_TR[CONTEXT=SocialExtDetailsDialog]" id="socialExtCloseButton">
++</div>
++
++<script>
++    "use strict";
++
++    (() => {
++        const { windowEl, options } = window.MUI.Windows.instances["socialExtDetailsDialog"];
++        const { peerLabel = "", socialExtInfo } = options.data ?? {};
++
++        const peerHeader = document.getElementById("socialExtPeerHeader");
++        const recognizedList = document.getElementById("socialExtRecognizedList");
++        const unknownList = document.getElementById("socialExtUnknownList");
++        const closeButton = document.getElementById("socialExtCloseButton");
++
++        const renderSocialExtDetails = (containerEls, label, info) => {
++            const {
++                peerHeaderEl,
++                recognizedListEl,
++                unknownListEl
++            } = containerEls;
++
++            peerHeaderEl.replaceChildren();
++            if (label) {
++                const labelStrong = document.createElement("strong");
++                labelStrong.textContent = "QBT_TR(Peer:)QBT_TR[CONTEXT=SocialExtDetailsDialog]";
++                const valueSpan = document.createElement("span");
++                valueSpan.textContent = ` ${label}`;
++                peerHeaderEl.append(labelStrong, valueSpan);
++                peerHeaderEl.classList.remove("invisible");
++            }
++            else {
++                peerHeaderEl.classList.add("invisible");
++            }
++
++            const { emails, names, unknown } = window.qBittorrent.DynamicTable.parseSocialExtInfo(info);
++
++            recognizedListEl.replaceChildren();
++            if ((emails.length === 0) && (names.length === 0)) {
++                const emptyDiv = document.createElement("div");
++                emptyDiv.className = "socialExtEmpty";
++                emptyDiv.textContent = "QBT_TR(None)QBT_TR[CONTEXT=SocialExtDetailsDialog]";
++                recognizedListEl.append(emptyDiv);
++            }
++            else {
++                const table = document.createElement("table");
++                table.className = "socialExtRecognizedTable";
++                const tbody = document.createElement("tbody");
++
++                const appendRow = (rowLabel, rowValue) => {
++                    const tr = document.createElement("tr");
++                    const th = document.createElement("th");
++                    th.scope = "row";
++                    th.textContent = rowLabel;
++                    const td = document.createElement("td");
++                    td.className = "socialExtValue";
++                    td.textContent = rowValue;
++                    tr.append(th, td);
++                    tbody.append(tr);
++                };
++
++                for (const addresses of emails)
++                    appendRow("QBT_TR(Email)QBT_TR[CONTEXT=PeerListWidget]", addresses);
++                for (const name of names)
++                    appendRow("QBT_TR(Social Name)QBT_TR[CONTEXT=PeerListWidget]", name);
++
++                table.append(tbody);
++                recognizedListEl.append(table);
++            }
++
++            unknownListEl.replaceChildren();
++            if (unknown.length === 0) {
++                const emptyDiv = document.createElement("div");
++                emptyDiv.className = "socialExtEmpty";
++                emptyDiv.textContent = "QBT_TR(None)QBT_TR[CONTEXT=SocialExtDetailsDialog]";
++                unknownListEl.append(emptyDiv);
++            }
++            else {
++                for (const entry of unknown) {
++                    const itemDiv = document.createElement("div");
++                    itemDiv.className = "socialExtUnknownItem";
++
++                    const typeDiv = document.createElement("div");
++                    typeDiv.className = "socialExtUnknownType";
++                    const hasType = (entry !== null) && (typeof entry === "object") && !Array.isArray(entry) && (typeof entry.t === "string") && (entry.t.length > 0);
++                    typeDiv.textContent = hasType ? entry.t : "QBT_TR(Unknown)QBT_TR[CONTEXT=SocialExtDetailsDialog]";
++
++                    const pre = document.createElement("pre");
++                    pre.className = "socialExtRawJson";
++                    let formatted;
++                    try {
++                        formatted = JSON.stringify(entry, null, 2);
++                    }
++                    catch (err) {
++                        formatted = String(entry);
++                    }
++                    pre.textContent = (formatted !== undefined) ? formatted : String(entry);
++
++                    itemDiv.append(typeDiv, pre);
++                    unknownListEl.append(itemDiv);
++                }
++            }
++        };
++
++        renderSocialExtDetails({
++            peerHeaderEl: peerHeader,
++            recognizedListEl: recognizedList,
++            unknownListEl: unknownList
++        }, peerLabel, socialExtInfo);
++
++        closeButton.addEventListener("click", () => {
++            window.qBittorrent.Client.closeWindow(windowEl);
++        });
++
++        // set tabindex so window element receives keydown events
++        windowEl.setAttribute("tabindex", "-1");
++        windowEl.focus();
++        windowEl.addEventListener("keydown", (e) => {
++            switch (e.key) {
++                case "Enter":
++                case "Escape":
++                    e.stopPropagation();
++                    window.qBittorrent.Client.closeWindow(windowEl);
++                    break;
++            }
++        });
++    })();
++</script>
+diff --git a/src/webui/www/translations/webui_zh_CN.ts b/src/webui/www/translations/webui_zh_CN.ts
+index 70be412..c2dd28e 100644
+--- a/src/webui/www/translations/webui_zh_CN.ts
++++ b/src/webui/www/translations/webui_zh_CN.ts
+@@ -1,6 +1,37 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <!DOCTYPE TS>
+ <TS version="2.1" language="zh">
++<context>
++    <name>SocialExtDetailsDialog</name>
++    <message>
++        <source>Peer Extension Details</source>
++        <translation>节点扩展信息详情</translation>
++    </message>
++    <message>
++        <source>Peer:</source>
++        <translation>节点：</translation>
++    </message>
++    <message>
++        <source>Recognized Providers</source>
++        <translation>已识别提供器</translation>
++    </message>
++    <message>
++        <source>Unrecognized Providers</source>
++        <translation>未识别提供器</translation>
++    </message>
++    <message>
++        <source>None</source>
++        <translation>无</translation>
++    </message>
++    <message>
++        <source>Unknown</source>
++        <translation>未知</translation>
++    </message>
++    <message>
++        <source>Close</source>
++        <translation>关闭</translation>
++    </message>
++</context>
+ <context>
+     <name>AboutDlg</name>
+     <message>
+@@ -2683,6 +2714,22 @@ Use ';' to split multiple entries. Can use wildcard '*'.</source>
+         <source>Port</source>
+         <translation>端口</translation>
+     </message>
++    <message>
++        <source>Email</source>
++        <translation>邮箱</translation>
++    </message>
++    <message>
++        <source>Social Name</source>
++        <translation>社交名称</translation>
++    </message>
++    <message>
++        <source>Extensions</source>
++        <translation>扩展信息</translation>
++    </message>
++    <message>
++        <source>View extension details (%1)</source>
++        <translation>查看扩展信息详情 (%1)</translation>
++    </message>
+     <message>
+         <source>Flags</source>
+         <translation>标志</translation>
+diff --git a/src/webui/www/webui.qrc b/src/webui/www/webui.qrc
+index c8459a1..c1c2001 100644
+--- a/src/webui/www/webui.qrc
++++ b/src/webui/www/webui.qrc
+@@ -444,6 +444,7 @@
+         <file>private/views/rssDownloader.html</file>
+         <file>private/views/search.html</file>
+         <file>private/views/searchplugins.html</file>
++        <file>private/views/socialExtDetails.html</file>
+         <file>private/views/statistics.html</file>
+         <file>private/views/torrentcreator.html</file>
+         <file>private/views/transferlist.html</file>

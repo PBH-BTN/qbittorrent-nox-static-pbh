@@ -1,0 +1,1527 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Thu, 10 Dec 2026 05:48:58 +0800
+Subject: [PATCH] Shield: Add plugin-based anti-leech rules, subscriptions and
+ raw peer information
+
+---
+ src/base/CMakeLists.txt                       |   2 +
+ src/base/bittorrent/antileechmanager.cpp      | 629 ++++++++++++++++++
+ src/base/bittorrent/antileechmanager.h        | 120 ++++
+ .../bittorrent/nativetorrentextension.cpp     | 127 +++-
+ src/base/bittorrent/peerinfo.cpp              |  98 ++-
+ src/base/bittorrent/peerinfo.h                |   8 +-
+ src/base/bittorrent/session.h                 |  14 +
+ src/base/bittorrent/sessionimpl.cpp           |  70 ++
+ src/base/bittorrent/sessionimpl.h             |  15 +
+ src/base/bittorrent/shieldstate.h             | 140 ++++
+ src/base/bittorrent/torrentimpl.cpp           |  16 +-
+ 11 files changed, 1228 insertions(+), 11 deletions(-)
+ create mode 100644 src/base/bittorrent/antileechmanager.cpp
+ create mode 100644 src/base/bittorrent/antileechmanager.h
+
+diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
+index 0a9e341..197dca5 100644
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -6,6 +6,7 @@ add_library(qbt_base STATIC
+     applicationcomponent.h
+     asyncfilestorage.h
+     bittorrent/addtorrentparams.h
++    bittorrent/antileechmanager.h
+     bittorrent/announcetimepoint.h
+     bittorrent/bandwidthscheduler.h
+     bittorrent/bencoderesumedatastorage.h
+@@ -154,6 +155,7 @@ add_library(qbt_base STATIC
+     bittorrent/ltqbitarray.cpp
+     bittorrent/nativesessionextension.cpp
+     bittorrent/nativetorrentextension.cpp
++    bittorrent/antileechmanager.cpp
+     bittorrent/peeraddress.cpp
+     bittorrent/peerinfo.cpp
+     bittorrent/portforwarderimpl.cpp
+diff --git a/src/base/bittorrent/antileechmanager.cpp b/src/base/bittorrent/antileechmanager.cpp
+new file mode 100644
+index 0000000..3c04562
+--- /dev/null
++++ b/src/base/bittorrent/antileechmanager.cpp
+@@ -0,0 +1,629 @@
++/*
++ * Bittorrent Client using Qt and libtorrent.
++ * Copyright (C) 2026  qBittorrent-ShieldEdition Contributors
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
++ *
++ * In addition, as a special exception, the copyright holders give permission to
++ * link this program with the OpenSSL project's "OpenSSL" library (or with
++ * modified versions of it that use the same license as the "OpenSSL" library),
++ * and distribute the linked executables. You must obey the GNU General Public
++ * License in all respects for all of the code used other than "OpenSSL".  If you
++ * modify file(s), you may extend this exception to your version of the file(s),
++ * but you are not obligated to do so. If you do not wish to do so, delete this
++ * exception statement from your version.
++ */
++
++#include "antileechmanager.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++
++#include <QHostAddress>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QJsonParseError>
++#include <QMetaObject>
++#include <QPointer>
++#include <QRegularExpression>
++#include <QThreadPool>
++#include <QUrl>
++
++#include "base/global.h"
++#include "base/logger.h"
++#include "base/net/downloadmanager.h"
++#include "base/path.h"
++#include "base/preferences.h"
++#include "base/profile.h"
++#include "base/utils/fs.h"
++#include "base/utils/io.h"
++#include "base/utils/net.h"
++
++using namespace std::chrono_literals;
++using namespace BitTorrent;
++
++namespace
++{
++    const Path CACHE_FILE_NAME {u"anti_leech_ip_subscriptions.cache"_s};
++    constexpr qint64 MAX_SUBSCRIPTION_BYTES = 32 * 1024 * 1024;
++    constexpr int MAX_INTERVAL_MINUTES = 7 * 24 * 60;
++
++    Path cacheFilePath()
++    {
++        return specialFolderLocation(SpecialFolder::Data) / CACHE_FILE_NAME;
++    }
++
++    QList<CompiledAntiLeechRule> compileRules(const QList<AntiLeechRule> &rules)
++    {
++        QList<CompiledAntiLeechRule> compiled;
++        compiled.reserve(rules.size());
++
++        for (const AntiLeechRule &rule : rules)
++        {
++            if (!rule.enabled || rule.pattern.isEmpty())
++                continue;
++
++            CompiledAntiLeechRule item;
++            item.matchType = rule.matchType;
++            item.pattern = rule.pattern;
++            if (rule.matchType == AntiLeechMatchType::Regex)
++            {
++                item.regex = QRegularExpression(rule.pattern, QRegularExpression::UseUnicodePropertiesOption);
++                if (!item.regex.isValid())
++                    continue;
++            }
++            compiled.append(std::move(item));
++        }
++
++        return compiled;
++    }
++
++    struct ParsedIPRanges
++    {
++        std::vector<ShieldFilterSnapshot::IPv4Range> ipv4Ranges;
++        std::vector<ShieldFilterSnapshot::IPv6Range> ipv6Ranges;
++    };
++
++    ParsedIPRanges parseIPSubscriptionTexts(const QStringList &texts)
++    {
++        ParsedIPRanges result;
++
++        for (const QString &text : texts)
++        {
++            qsizetype pos = 0;
++            const qsizetype len = text.size();
++            while (pos < len)
++            {
++                qsizetype lineEnd = text.indexOf(u'\n', pos);
++                if (lineEnd < 0)
++                    lineEnd = len;
++
++                QStringView line {QStringView(text).sliced(pos, lineEnd - pos)};
++                pos = lineEnd + 1;
++
++                const qsizetype hashIdx = line.indexOf(u'#');
++                if (hashIdx >= 0)
++                    line = line.first(hashIdx);
++                const qsizetype semiIdx = line.indexOf(u';');
++                if (semiIdx >= 0)
++                    line = line.first(semiIdx);
++
++                line = line.trimmed();
++                if (line.isEmpty() || line.startsWith(u"//"))
++                    continue;
++
++                const std::optional<Utils::Net::IPRange> range = Utils::Net::parseIPRange(line, false);
++                if (!range)
++                    continue;
++
++                const QHostAddress &first = range->first;
++                const QHostAddress &last = range->second;
++                if (first.protocol() == QAbstractSocket::IPv4Protocol)
++                {
++                    result.ipv4Ranges.emplace_back(first.toIPv4Address(), last.toIPv4Address());
++                }
++                else if (first.protocol() == QAbstractSocket::IPv6Protocol)
++                {
++                    bool firstOk = false;
++                    bool lastOk = false;
++                    const quint32 v4First = first.toIPv4Address(&firstOk);
++                    const quint32 v4Last = last.toIPv4Address(&lastOk);
++                    if (firstOk && lastOk)
++                    {
++                        result.ipv4Ranges.emplace_back(v4First, v4Last);
++                    }
++                    else
++                    {
++                        ShieldFilterSnapshot::IPv6Address arrFirst {};
++                        ShieldFilterSnapshot::IPv6Address arrLast {};
++                        const Q_IPV6ADDR rawFirst = first.toIPv6Address();
++                        const Q_IPV6ADDR rawLast = last.toIPv6Address();
++                        std::memcpy(arrFirst.data(), rawFirst.c, arrFirst.size());
++                        std::memcpy(arrLast.data(), rawLast.c, arrLast.size());
++                        result.ipv6Ranges.emplace_back(arrFirst, arrLast);
++                    }
++                }
++            }
++        }
++
++        if (!result.ipv4Ranges.empty())
++        {
++            std::sort(result.ipv4Ranges.begin(), result.ipv4Ranges.end());
++            std::vector<ShieldFilterSnapshot::IPv4Range> merged;
++            merged.reserve(result.ipv4Ranges.size());
++            merged.push_back(result.ipv4Ranges.front());
++            for (size_t i = 1; i < result.ipv4Ranges.size(); ++i)
++            {
++                const auto &next = result.ipv4Ranges[i];
++                auto &cur = merged.back();
++                if ((next.first <= cur.second)
++                    || ((cur.second < 0xFFFFFFFFu) && (next.first == (cur.second + 1))))
++                {
++                    cur.second = std::max(cur.second, next.second);
++                }
++                else
++                {
++                    merged.push_back(next);
++                }
++            }
++            result.ipv4Ranges = std::move(merged);
++        }
++
++        if (!result.ipv6Ranges.empty())
++        {
++            std::sort(result.ipv6Ranges.begin(), result.ipv6Ranges.end());
++            std::vector<ShieldFilterSnapshot::IPv6Range> merged;
++            merged.reserve(result.ipv6Ranges.size());
++            merged.push_back(result.ipv6Ranges.front());
++            for (size_t i = 1; i < result.ipv6Ranges.size(); ++i)
++            {
++                const auto &next = result.ipv6Ranges[i];
++                auto &cur = merged.back();
++                if (next.first <= cur.second)
++                    cur.second = std::max(cur.second, next.second);
++                else
++                    merged.push_back(next);
++            }
++            result.ipv6Ranges = std::move(merged);
++        }
++
++        return result;
++    }
++
++    QList<AntiLeechRule> parseRulesJsonString(const QString &jsonStr)
++    {
++        if (jsonStr.trimmed().isEmpty())
++            return {};
++
++        QJsonParseError err;
++        const QJsonDocument doc = QJsonDocument::fromJson(jsonStr.toUtf8(), &err);
++        if ((err.error != QJsonParseError::NoError) || !doc.isArray())
++            return {};
++
++        return AntiLeechManager::rulesFromJsonArray(doc.array());
++    }
++
++    QString serializeRulesJsonString(const QList<AntiLeechRule> &rules)
++    {
++        const QJsonDocument doc(AntiLeechManager::rulesToJsonArray(rules));
++        return QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
++    }
++}
++
++AntiLeechManager::AntiLeechManager(std::shared_ptr<ShieldSessionState> sessionState, QObject *parent)
++    : QObject(parent)
++    , m_sessionState {std::move(sessionState)}
++    , m_peerIdRulesSetting {u"BitTorrent/Session/AntiLeech/PeerIdRules"_s, u"[]"_s}
++    , m_clientNameRulesSetting {u"BitTorrent/Session/AntiLeech/ClientNameRules"_s, u"[]"_s}
++    , m_ipSubscriptionsSetting {u"BitTorrent/Session/AntiLeech/IPSubscriptions"_s}
++    , m_ipUpdateIntervalSetting {u"BitTorrent/Session/AntiLeech/IPUpdateIntervalMinutes"_s, 30}
++{
++    m_peerIdRules = parseRulesJsonString(m_peerIdRulesSetting.get());
++    m_clientNameRules = parseRulesJsonString(m_clientNameRulesSetting.get());
++    m_ipSubscriptions = m_ipSubscriptionsSetting.get();
++
++    const int interval = std::clamp(m_ipUpdateIntervalSetting.get(), 0, MAX_INTERVAL_MINUTES);
++    if (interval != m_ipUpdateIntervalSetting.get())
++        m_ipUpdateIntervalSetting = interval;
++
++    connect(&m_updateTimer, &QTimer::timeout, this, &AntiLeechManager::refreshIPSubscriptions);
++
++    publishSnapshot();
++    restartUpdateTimer();
++
++    if (!m_ipSubscriptions.isEmpty())
++    {
++        loadCachedIPSubscriptions();
++        if (interval > 0)
++            QTimer::singleShot(2s, this, &AntiLeechManager::refreshIPSubscriptions);
++    }
++}
++
++AntiLeechManager::~AntiLeechManager()
++{
++    m_parsePool.waitForDone();
++}
++
++QList<AntiLeechRule> AntiLeechManager::peerIdRules() const
++{
++    return m_peerIdRules;
++}
++
++void AntiLeechManager::setPeerIdRules(const QList<AntiLeechRule> &rules)
++{
++    if (rules == m_peerIdRules)
++        return;
++
++    m_peerIdRules = rules;
++    m_peerIdRulesSetting = serializeRulesJsonString(rules);
++    publishSnapshot();
++}
++
++QList<AntiLeechRule> AntiLeechManager::clientNameRules() const
++{
++    return m_clientNameRules;
++}
++
++void AntiLeechManager::setClientNameRules(const QList<AntiLeechRule> &rules)
++{
++    if (rules == m_clientNameRules)
++        return;
++
++    m_clientNameRules = rules;
++    m_clientNameRulesSetting = serializeRulesJsonString(rules);
++    publishSnapshot();
++}
++
++QStringList AntiLeechManager::ipSubscriptions() const
++{
++    return m_ipSubscriptions;
++}
++
++void AntiLeechManager::setIPSubscriptions(const QStringList &urls)
++{
++    QStringList cleaned;
++    cleaned.reserve(urls.size());
++    for (const QString &url : urls)
++    {
++        const QString trimmed = url.trimmed();
++        if (!trimmed.isEmpty() && !cleaned.contains(trimmed))
++            cleaned.append(trimmed);
++    }
++
++    if (cleaned == m_ipSubscriptions)
++        return;
++
++    m_ipSubscriptions = cleaned;
++    m_ipSubscriptionsSetting = cleaned;
++
++    if (m_ipSubscriptions.isEmpty())
++    {
++        ++m_refreshGeneration;
++        ++m_parseGeneration;
++        m_isUpdatingIPSubscriptions = false;
++        m_ipv4Ranges.clear();
++        m_ipv6Ranges.clear();
++        m_loadedIPRuleCount = 0;
++        m_lastIPUpdateError.clear();
++        Utils::Fs::removeFile(cacheFilePath());
++        publishSnapshot();
++        restartUpdateTimer();
++        emit ipSubscriptionsUpdated(0);
++        return;
++    }
++
++    restartUpdateTimer();
++    refreshIPSubscriptions();
++}
++
++int AntiLeechManager::ipUpdateIntervalMinutes() const
++{
++    return std::clamp(m_ipUpdateIntervalSetting.get(), 0, MAX_INTERVAL_MINUTES);
++}
++
++void AntiLeechManager::setIPUpdateIntervalMinutes(const int minutes)
++{
++    const int clamped = std::clamp(minutes, 0, MAX_INTERVAL_MINUTES);
++    if (clamped == m_ipUpdateIntervalSetting.get())
++        return;
++
++    m_ipUpdateIntervalSetting = clamped;
++    restartUpdateTimer();
++}
++
++quint64 AntiLeechManager::rejectedPeerCount() const
++{
++    return m_sessionState ? m_sessionState->rejectedPeerCount.load(std::memory_order_relaxed) : 0;
++}
++
++qsizetype AntiLeechManager::loadedIPRuleCount() const
++{
++    return m_loadedIPRuleCount;
++}
++
++QDateTime AntiLeechManager::lastIPUpdateTime() const
++{
++    return m_lastIPUpdateTime;
++}
++
++bool AntiLeechManager::isUpdatingIPSubscriptions() const
++{
++    return m_isUpdatingIPSubscriptions;
++}
++
++QString AntiLeechManager::lastIPUpdateError() const
++{
++    return m_lastIPUpdateError;
++}
++
++void AntiLeechManager::refreshIPSubscriptions()
++{
++    if (m_ipSubscriptions.isEmpty())
++        return;
++
++    const quint64 generation = ++m_refreshGeneration;
++    ++m_parseGeneration;
++    m_isUpdatingIPSubscriptions = true;
++    m_lastIPUpdateError.clear();
++
++    struct BatchState
++    {
++        int pending = 0;
++        int succeeded = 0;
++        QStringList texts;
++        QStringList errors;
++    };
++
++    auto batch = std::make_shared<BatchState>();
++    QStringList validURLs;
++    for (const QString &rawURL : m_ipSubscriptions)
++    {
++        const QString normalized = normalizeSubscriptionURL(rawURL);
++        if (!Net::DownloadManager::hasSupportedScheme(normalized))
++        {
++            batch->errors.append(tr("Unsupported URL scheme: %1").arg(rawURL));
++            continue;
++        }
++        validURLs.append(normalized);
++    }
++
++    if (validURLs.isEmpty())
++    {
++        m_isUpdatingIPSubscriptions = false;
++        m_lastIPUpdateError = batch->errors.join(u"; "_s);
++        LogMsg(tr("Anti-Leech IP subscription refresh skipped: %1").arg(m_lastIPUpdateError), Log::WARNING);
++        return;
++    }
++
++    batch->pending = static_cast<int>(validURLs.size());
++    const bool useProxy = Preferences::instance()->useProxyForGeneralPurposes();
++    const QPointer<AntiLeechManager> self {this};
++
++    for (const QString &url : validURLs)
++    {
++        const Net::DownloadRequest req = Net::DownloadRequest(url).limit(MAX_SUBSCRIPTION_BYTES);
++        Net::DownloadManager::instance()->download(req, useProxy, this
++            , [this, self, batch, generation](const Net::DownloadResult &result)
++        {
++            if (!self || (generation != m_refreshGeneration))
++                return;
++
++            if (result.status == Net::DownloadStatus::Success)
++            {
++                ++batch->succeeded;
++                batch->texts.append(QString::fromUtf8(result.data));
++            }
++            else
++            {
++                batch->errors.append(u"%1 (%2)"_s.arg(result.url, result.errorString));
++                LogMsg(tr("Failed to download Anti-Leech IP subscription '%1': %2")
++                    .arg(result.url, result.errorString), Log::WARNING);
++            }
++
++            if (--batch->pending > 0)
++                return;
++
++            m_isUpdatingIPSubscriptions = false;
++            m_lastIPUpdateError = batch->errors.join(u"; "_s);
++
++            if (batch->succeeded > 0)
++            {
++                m_lastIPUpdateTime = QDateTime::currentDateTimeUtc();
++                parseIPSubscriptionTextsAsync(std::move(batch->texts), true, ++m_parseGeneration);
++            }
++            else
++            {
++                LogMsg(tr("All Anti-Leech IP subscription downloads failed."), Log::WARNING);
++            }
++        });
++    }
++}
++
++void AntiLeechManager::bumpSnapshotVersion()
++{
++    publishSnapshot();
++}
++
++QString AntiLeechManager::matchTypeToString(const AntiLeechMatchType type)
++{
++    switch (type)
++    {
++    case AntiLeechMatchType::StartsWith:
++        return u"startswith"_s;
++    case AntiLeechMatchType::EndsWith:
++        return u"endswith"_s;
++    case AntiLeechMatchType::Contains:
++        return u"contains"_s;
++    case AntiLeechMatchType::Equals:
++        return u"equals"_s;
++    case AntiLeechMatchType::Regex:
++        return u"regex"_s;
++    }
++    return u"contains"_s;
++}
++
++std::optional<AntiLeechMatchType> AntiLeechManager::matchTypeFromString(const QString &str)
++{
++    const QString lower = str.trimmed().toLower();
++    if (lower == u"startswith")
++        return AntiLeechMatchType::StartsWith;
++    if (lower == u"endswith")
++        return AntiLeechMatchType::EndsWith;
++    if (lower == u"contains")
++        return AntiLeechMatchType::Contains;
++    if (lower == u"equals")
++        return AntiLeechMatchType::Equals;
++    if (lower == u"regex")
++        return AntiLeechMatchType::Regex;
++    return std::nullopt;
++}
++
++QJsonArray AntiLeechManager::rulesToJsonArray(const QList<AntiLeechRule> &rules)
++{
++    QJsonArray array;
++    for (const AntiLeechRule &rule : rules)
++    {
++        array.append(QJsonObject {
++            {u"matchType"_s, matchTypeToString(rule.matchType)},
++            {u"pattern"_s, rule.pattern},
++            {u"enabled"_s, rule.enabled}
++        });
++    }
++    return array;
++}
++
++QList<AntiLeechRule> AntiLeechManager::rulesFromJsonArray(const QJsonArray &array)
++{
++    QList<AntiLeechRule> rules;
++    rules.reserve(array.size());
++
++    for (const QJsonValue &val : array)
++    {
++        if (!val.isObject())
++            continue;
++
++        const QJsonObject obj = val.toObject();
++        const std::optional<AntiLeechMatchType> matchType = matchTypeFromString(obj.value(u"matchType"_s).toString());
++        if (!matchType)
++            continue;
++
++        AntiLeechRule rule;
++        rule.matchType = *matchType;
++        rule.pattern = obj.value(u"pattern"_s).toString();
++        rule.enabled = obj.value(u"enabled"_s).toBool(true);
++        if (!rule.pattern.isEmpty())
++            rules.append(std::move(rule));
++    }
++
++    return rules;
++}
++
++QString AntiLeechManager::normalizeSubscriptionURL(const QString &url)
++{
++    const QString trimmed = url.trimmed();
++    const QUrl parsed = QUrl::fromUserInput(trimmed);
++    if (!parsed.isValid())
++        return trimmed;
++
++    if ((parsed.host().compare(u"github.com", Qt::CaseInsensitive) == 0))
++    {
++        const QString path = parsed.path();
++        const QStringList segments = path.split(u'/', Qt::SkipEmptyParts);
++        if ((segments.size() >= 5) && (segments[2] == u"blob"))
++        {
++            QStringList rawSegments;
++            rawSegments.reserve(segments.size() - 1);
++            rawSegments.append(segments[0]);
++            rawSegments.append(segments[1]);
++            for (qsizetype i = 3; i < segments.size(); ++i)
++                rawSegments.append(segments[i]);
++
++            QUrl rawURL;
++            rawURL.setScheme(u"https"_s);
++            rawURL.setHost(u"raw.githubusercontent.com"_s);
++            rawURL.setPath(u'/' + rawSegments.join(u'/'));
++            return rawURL.toString();
++        }
++    }
++
++    return trimmed;
++}
++
++void AntiLeechManager::publishSnapshot()
++{
++    if (!m_sessionState)
++        return;
++
++    auto snapshot = std::make_shared<ShieldFilterSnapshot>();
++    snapshot->version = ++m_snapshotVersion;
++    snapshot->peerIdRules = compileRules(m_peerIdRules);
++    snapshot->clientNameRules = compileRules(m_clientNameRules);
++    snapshot->ipv4Ranges = m_ipv4Ranges;
++    snapshot->ipv6Ranges = m_ipv6Ranges;
++    m_sessionState->setSnapshot(std::move(snapshot));
++}
++
++void AntiLeechManager::restartUpdateTimer()
++{
++    const int minutes = ipUpdateIntervalMinutes();
++    if ((minutes <= 0) || m_ipSubscriptions.isEmpty())
++    {
++        m_updateTimer.stop();
++        return;
++    }
++
++    m_updateTimer.start(std::chrono::minutes(minutes));
++}
++
++void AntiLeechManager::loadCachedIPSubscriptions()
++{
++    const Path path = cacheFilePath();
++    const auto readRes = Utils::IO::readFile(path, MAX_SUBSCRIPTION_BYTES * 8);
++    if (!readRes)
++        return;
++
++    parseIPSubscriptionTextsAsync({QString::fromUtf8(readRes.value())}, false, ++m_parseGeneration);
++}
++
++void AntiLeechManager::parseIPSubscriptionTextsAsync(QStringList texts, const bool saveCache, const quint64 generation)
++{
++    const QPointer<AntiLeechManager> self {this};
++    m_parsePool.start([this, self, texts = std::move(texts), saveCache, generation]() mutable
++    {
++        ParsedIPRanges parsed = parseIPSubscriptionTexts(texts);
++        const qsizetype ruleCount = static_cast<qsizetype>(parsed.ipv4Ranges.size() + parsed.ipv6Ranges.size());
++
++        QMetaObject::invokeMethod(this, [this, self, parsed = std::move(parsed), texts = std::move(texts)
++                , saveCache, ruleCount, generation]() mutable
++        {
++            if (!self || (generation != m_parseGeneration))
++                return;
++
++            if (saveCache)
++            {
++                const auto result = Utils::IO::saveToFile(cacheFilePath(), texts.join(u'\n').toUtf8());
++                if (!result)
++                    LogMsg(tr("Failed to save Anti-Leech IP subscription cache: %1").arg(result.error()), Log::WARNING);
++            }
++            m_ipv4Ranges = std::move(parsed.ipv4Ranges);
++            m_ipv6Ranges = std::move(parsed.ipv6Ranges);
++            m_loadedIPRuleCount = ruleCount;
++            publishSnapshot();
++            LogMsg(tr("Anti-Leech IP subscriptions updated: %1 IP ranges active.").arg(ruleCount), Log::INFO);
++            emit ipSubscriptionsUpdated(ruleCount);
++        }, Qt::QueuedConnection);
++    });
++}
+diff --git a/src/base/bittorrent/antileechmanager.h b/src/base/bittorrent/antileechmanager.h
+new file mode 100644
+index 0000000..c77509b
+--- /dev/null
++++ b/src/base/bittorrent/antileechmanager.h
+@@ -0,0 +1,120 @@
++/*
++ * Bittorrent Client using Qt and libtorrent.
++ * Copyright (C) 2026  qBittorrent-ShieldEdition Contributors
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
++ *
++ * In addition, as a special exception, the copyright holders give permission to
++ * link this program with the OpenSSL project's "OpenSSL" library (or with
++ * modified versions of it that use the same license as the "OpenSSL" library),
++ * and distribute the linked executables. You must obey the GNU General Public
++ * License in all respects for all of the code used other than "OpenSSL".  If you
++ * modify file(s), you may extend this exception to your version of the file(s),
++ * but you are not obligated to do so. If you do not wish to do so, delete this
++ * exception statement from your version.
++ */
++
++#pragma once
++
++#include <memory>
++#include <optional>
++#include <vector>
++
++#include <QtTypes>
++#include <QDateTime>
++#include <QJsonArray>
++#include <QList>
++#include <QObject>
++#include <QString>
++#include <QStringList>
++#include <QTimer>
++#include <QThreadPool>
++
++#include "base/settingvalue.h"
++#include "shieldstate.h"
++
++namespace BitTorrent
++{
++    class AntiLeechManager final : public QObject
++    {
++        Q_OBJECT
++        Q_DISABLE_COPY_MOVE(AntiLeechManager)
++
++    public:
++        explicit AntiLeechManager(std::shared_ptr<ShieldSessionState> sessionState, QObject *parent = nullptr);
++        ~AntiLeechManager() override;
++
++        QList<AntiLeechRule> peerIdRules() const;
++        void setPeerIdRules(const QList<AntiLeechRule> &rules);
++
++        QList<AntiLeechRule> clientNameRules() const;
++        void setClientNameRules(const QList<AntiLeechRule> &rules);
++
++        QStringList ipSubscriptions() const;
++        void setIPSubscriptions(const QStringList &urls);
++
++        int ipUpdateIntervalMinutes() const;
++        void setIPUpdateIntervalMinutes(int minutes);
++
++        quint64 rejectedPeerCount() const;
++        qsizetype loadedIPRuleCount() const;
++        QDateTime lastIPUpdateTime() const;
++        bool isUpdatingIPSubscriptions() const;
++        QString lastIPUpdateError() const;
++
++        void refreshIPSubscriptions();
++        void bumpSnapshotVersion();
++
++        static QString matchTypeToString(AntiLeechMatchType type);
++        static std::optional<AntiLeechMatchType> matchTypeFromString(const QString &str);
++        static QJsonArray rulesToJsonArray(const QList<AntiLeechRule> &rules);
++        static QList<AntiLeechRule> rulesFromJsonArray(const QJsonArray &array);
++        static QString normalizeSubscriptionURL(const QString &url);
++
++    signals:
++        void ipSubscriptionsUpdated(qsizetype ruleCount);
++
++    private:
++        void publishSnapshot();
++        void restartUpdateTimer();
++        void loadCachedIPSubscriptions();
++        void parseIPSubscriptionTextsAsync(QStringList texts, bool saveCache, quint64 generation);
++
++        std::shared_ptr<ShieldSessionState> m_sessionState;
++
++        CachedSettingValue<QString> m_peerIdRulesSetting;
++        CachedSettingValue<QString> m_clientNameRulesSetting;
++        CachedSettingValue<QStringList> m_ipSubscriptionsSetting;
++        CachedSettingValue<int> m_ipUpdateIntervalSetting;
++
++        QList<AntiLeechRule> m_peerIdRules;
++        QList<AntiLeechRule> m_clientNameRules;
++        QStringList m_ipSubscriptions;
++
++        std::vector<ShieldFilterSnapshot::IPv4Range> m_ipv4Ranges;
++        std::vector<ShieldFilterSnapshot::IPv6Range> m_ipv6Ranges;
++
++        quint64 m_snapshotVersion = 1;
++        quint64 m_refreshGeneration = 0;
++        quint64 m_parseGeneration = 0;
++        qsizetype m_loadedIPRuleCount = 0;
++        bool m_isUpdatingIPSubscriptions = false;
++        QDateTime m_lastIPUpdateTime;
++        QString m_lastIPUpdateError;
++
++        QTimer m_updateTimer;
++        QThreadPool m_parsePool;
++    };
++}
+diff --git a/src/base/bittorrent/nativetorrentextension.cpp b/src/base/bittorrent/nativetorrentextension.cpp
+index ef1f3db..2562a8a 100644
+--- a/src/base/bittorrent/nativetorrentextension.cpp
++++ b/src/base/bittorrent/nativetorrentextension.cpp
+@@ -29,8 +29,13 @@
+ #include "nativetorrentextension.h"
+ 
+ #include <string>
++#include <chrono>
+ 
+ #include <libtorrent/entry.hpp>
++#include <libtorrent/bdecode.hpp>
++#include <libtorrent/error_code.hpp>
++#include <libtorrent/peer_info.hpp>
++#include <libtorrent/operations.hpp>
+ #include <libtorrent/peer_connection_handle.hpp>
+ #include <libtorrent/torrent_info.hpp>
+ #include <libtorrent/torrent_status.hpp>
+@@ -42,11 +47,58 @@ namespace
+     class ShieldPeerPlugin final : public lt::peer_plugin
+     {
+     public:
+-        ShieldPeerPlugin(std::shared_ptr<BitTorrent::ShieldSessionState> sessionState
++        ShieldPeerPlugin(const lt::peer_connection_handle &connection
++                , std::shared_ptr<BitTorrent::ShieldSessionState> sessionState
+                 , std::shared_ptr<BitTorrent::ShieldTorrentState> torrentState)
+-            : m_sessionState {std::move(sessionState)}
++            : m_connection {connection}
++            , m_sessionState {std::move(sessionState)}
+             , m_torrentState {std::move(torrentState)}
+         {
++            const auto &endpoint = m_connection.remote();
++            m_endpoint = endpoint.address().to_string() + ":" + std::to_string(endpoint.port());
++            const std::scoped_lock lock {m_torrentState->peersMutex};
++            m_torrentState->activePeers[m_endpoint] = m_handshake;
++        }
++
++        ~ShieldPeerPlugin() override
++        {
++            const std::scoped_lock lock {m_torrentState->peersMutex};
++            const auto it = m_torrentState->activePeers.find(m_endpoint);
++            if ((it != m_torrentState->activePeers.end()) && (it->second == m_handshake))
++                m_torrentState->activePeers.erase(it);
++        }
++
++        void on_connected() override
++        {
++            check();
++        }
++
++        bool on_handshake(lt::span<const char> reserved) override
++        {
++            m_receivedHandshake = true;
++            m_handshakeTime = std::chrono::steady_clock::now();
++            m_supportsExtensions = (reserved.size() >= 6) && ((reserved[5] & 0x10) != 0);
++            check();
++            return true;
++        }
++
++        bool on_extension_handshake(const lt::bdecode_node &handshake) override
++        {
++            const auto version = handshake.dict_find_string("v");
++            const auto raw = version ? version.string_value() : lt::string_view {};
++            m_rawClient = QByteArray(raw.data(), raw.size());
++            m_receivedExtendedHandshake = true;
++            {
++                const std::scoped_lock lock {m_torrentState->peersMutex};
++                m_handshake->clientName = m_rawClient;
++            }
++            check();
++            return true;
++        }
++
++        void tick() override
++        {
++            check();
+         }
+ 
+         void add_handshake(lt::entry &handshake) override
+@@ -65,6 +117,71 @@ namespace
+         }
+ 
+     private:
++        void check()
++        {
++            if (m_rejected || m_connection.is_disconnecting() || !m_sessionState)
++                return;
++
++            // Metadata-less connections cannot safely be classified as public.
++            if (m_sessionState->ignorePrivateTorrents.load(std::memory_order_relaxed)
++                && (!m_torrentState->hasMetadata.load(std::memory_order_acquire)
++                    || m_torrentState->isPrivate.load(std::memory_order_relaxed)))
++                return;
++
++            const auto snapshot = m_sessionState->snapshot();
++            bool reject = false;
++            if (snapshot)
++            {
++                const auto address = m_connection.remote().address();
++                if (address.is_v4())
++                    reject = snapshot->matchesIPv4(address.to_v4().to_uint());
++                else if (address.is_v6())
++                {
++                    const auto bytes = address.to_v6().to_bytes();
++                    BitTorrent::ShieldFilterSnapshot::IPv6Address ip {};
++                    std::copy(bytes.begin(), bytes.end(), ip.begin());
++                    // Treat IPv4-mapped IPv6 addresses like their IPv4 counterpart.
++                    if (address.to_v6().is_v4_mapped())
++                        reject = snapshot->matchesIPv4((quint32(ip[12]) << 24)
++                            | (quint32(ip[13]) << 16) | (quint32(ip[14]) << 8) | ip[15]);
++                    else
++                        reject = snapshot->matchesIPv6(ip);
++                }
++                if (m_receivedHandshake)
++                {
++                    const auto &pid = m_connection.pid();
++                    reject |= snapshot->matchesPeerId(QString::fromLatin1(pid.data(), pid.size()));
++                }
++                if (m_receivedExtendedHandshake)
++                    reject |= snapshot->matchesClientName(QString::fromUtf8(m_rawClient));
++            }
++            if (m_sessionState->banUnknownPeers.load(std::memory_order_relaxed) && m_receivedHandshake)
++            {
++                reject |= m_connection.pid().is_all_zeros();
++                reject |= !m_supportsExtensions || (m_receivedExtendedHandshake && m_rawClient.isEmpty());
++                // Give BEP 10 peers time to send their extended handshake.
++                reject |= !m_receivedExtendedHandshake
++                    && ((std::chrono::steady_clock::now() - m_handshakeTime) >= std::chrono::seconds(30));
++            }
++            if (!reject)
++                return;
++
++            m_rejected = true;
++            m_sessionState->rejectedPeerCount.fetch_add(1, std::memory_order_relaxed);
++            m_torrentState->rejectedPeerCount.fetch_add(1, std::memory_order_relaxed);
++            m_connection.disconnect(lt::errors::banned_by_ip_filter, lt::operation_t::bittorrent);
++        }
++
++        lt::peer_connection_handle m_connection;
++        std::string m_endpoint;
++        std::shared_ptr<BitTorrent::ShieldTorrentState::PeerHandshake> m_handshake
++            = std::make_shared<BitTorrent::ShieldTorrentState::PeerHandshake>();
++        QByteArray m_rawClient;
++        std::chrono::steady_clock::time_point m_handshakeTime;
++        bool m_receivedHandshake = false;
++        bool m_receivedExtendedHandshake = false;
++        bool m_supportsExtensions = false;
++        bool m_rejected = false;
+         std::shared_ptr<BitTorrent::ShieldSessionState> m_sessionState;
+         std::shared_ptr<BitTorrent::ShieldTorrentState> m_torrentState;
+     };
+@@ -104,12 +221,12 @@ std::shared_ptr<lt::peer_plugin> NativeTorrentExtension::new_connection(const lt
+     if (peerConnection.type() != lt::connection_type::bittorrent)
+         return {};
+ 
+-    return std::make_shared<ShieldPeerPlugin>(m_sessionState, m_torrentState);
++    return std::make_shared<ShieldPeerPlugin>(peerConnection, m_sessionState, m_torrentState);
+ }
+ 
+ void NativeTorrentExtension::on_state(const lt::torrent_status::state_t state)
+ {
+-    if (!m_torrentState->hasMetadata.load(std::memory_order_relaxed)
++    if (!m_torrentState->hasMetadata.load(std::memory_order_acquire)
+             && (state != lt::torrent_status::downloading_metadata))
+     {
+         updateTorrentPrivacy(m_torrentHandle.torrent_file());
+@@ -131,5 +248,5 @@ void NativeTorrentExtension::updateTorrentPrivacy(const std::shared_ptr<const lt
+         return;
+ 
+     m_torrentState->isPrivate.store(torrentInfo->priv(), std::memory_order_relaxed);
+-    m_torrentState->hasMetadata.store(true, std::memory_order_relaxed);
++    m_torrentState->hasMetadata.store(true, std::memory_order_release);
+ }
+diff --git a/src/base/bittorrent/peerinfo.cpp b/src/base/bittorrent/peerinfo.cpp
+index a79154f..9b97fbc 100644
+--- a/src/base/bittorrent/peerinfo.cpp
++++ b/src/base/bittorrent/peerinfo.cpp
+@@ -29,8 +29,10 @@
+ #include "peerinfo.h"
+ 
+ #include <libtorrent/version.hpp>
++#include <libtorrent/time.hpp>
+ 
+ #include <QBitArray>
++#include <QJsonArray>
+ 
+ #include "base/bittorrent/ltqbitarray.h"
+ #include "base/net/geoipmanager.h"
+@@ -40,8 +42,9 @@
+ 
+ using namespace BitTorrent;
+ 
+-PeerInfo::PeerInfo(const lt::peer_info &nativeInfo, const QBitArray &allPieces)
++PeerInfo::PeerInfo(const lt::peer_info &nativeInfo, const QBitArray &allPieces, QByteArray rawClientName)
+     : m_nativeInfo(nativeInfo)
++    , m_rawClientName {std::move(rawClientName)}
+     , m_relevance(calcRelevance(allPieces))
+ {
+     determineFlags();
+@@ -217,6 +220,99 @@ QString PeerInfo::client() const
+     return client;
+ }
+ 
++QByteArray PeerInfo::rawPeerId() const
++{
++    return {m_nativeInfo.pid.data(), m_nativeInfo.pid.size()};
++}
++
++QByteArray PeerInfo::rawClientName() const
++{
++    return m_rawClientName;
++}
++
++QJsonObject PeerInfo::nativeInfoJSON() const
++{
++    const auto &p = m_nativeInfo;
++    QJsonArray pieceFlags;
++    const QBitArray bits = pieces();
++    for (qsizetype i = 0; i < bits.size(); ++i)
++        pieceFlags.append(bits.testBit(i));
++
++    const auto endpointJSON = [](const lt::tcp::endpoint &endpoint) -> QJsonObject
++    {
++        return {{u"address"_s, QString::fromStdString(endpoint.address().to_string())},
++            {u"port"_s, endpoint.port()}};
++    };
++    QJsonObject result {
++        {u"client"_s, QString::fromStdString(p.client)},
++        {u"pieces"_s, pieceFlags},
++        {u"total_download"_s, static_cast<qint64>(p.total_download)},
++        {u"total_upload"_s, static_cast<qint64>(p.total_upload)},
++        {u"last_request"_s, static_cast<qint64>(lt::total_milliseconds(p.last_request))},
++        {u"last_active"_s, static_cast<qint64>(lt::total_milliseconds(p.last_active))},
++        {u"download_queue_time"_s, static_cast<qint64>(lt::total_milliseconds(p.download_queue_time))},
++        {u"flags"_s, static_cast<qint64>(static_cast<std::uint32_t>(p.flags))},
++        {u"source"_s, static_cast<int>(static_cast<std::uint8_t>(p.source))},
++        {u"up_speed"_s, p.up_speed},
++        {u"down_speed"_s, p.down_speed},
++        {u"payload_up_speed"_s, p.payload_up_speed},
++        {u"payload_down_speed"_s, p.payload_down_speed},
++        {u"pid"_s, QString::fromLatin1(rawPeerId().toBase64())},
++        {u"queue_bytes"_s, p.queue_bytes},
++        {u"request_timeout"_s, p.request_timeout},
++        {u"send_buffer_size"_s, p.send_buffer_size},
++        {u"used_send_buffer"_s, p.used_send_buffer},
++        {u"receive_buffer_size"_s, p.receive_buffer_size},
++        {u"used_receive_buffer"_s, p.used_receive_buffer},
++        {u"receive_buffer_watermark"_s, p.receive_buffer_watermark},
++        {u"num_hashfails"_s, p.num_hashfails},
++        {u"download_queue_length"_s, p.download_queue_length},
++        {u"timed_out_requests"_s, p.timed_out_requests},
++        {u"busy_requests"_s, p.busy_requests},
++        {u"requests_in_buffer"_s, p.requests_in_buffer},
++        {u"target_dl_queue_length"_s, p.target_dl_queue_length},
++        {u"upload_queue_length"_s, p.upload_queue_length},
++        {u"failcount"_s, p.failcount},
++        {u"downloading_piece_index"_s, static_cast<int>(p.downloading_piece_index)},
++        {u"downloading_block_index"_s, p.downloading_block_index},
++        {u"downloading_progress"_s, p.downloading_progress},
++        {u"downloading_total"_s, p.downloading_total},
++        {u"connection_type"_s, static_cast<int>(p.connection_type)},
++        {u"pending_disk_bytes"_s, p.pending_disk_bytes},
++        {u"pending_disk_read_bytes"_s, p.pending_disk_read_bytes},
++        {u"send_quota"_s, p.send_quota},
++        {u"receive_quota"_s, p.receive_quota},
++        {u"rtt"_s, p.rtt},
++        {u"num_pieces"_s, p.num_pieces},
++        {u"download_rate_peak"_s, p.download_rate_peak},
++        {u"upload_rate_peak"_s, p.upload_rate_peak},
++        {u"progress"_s, p.progress},
++        {u"progress_ppm"_s, p.progress_ppm},
++        {u"read_state"_s, static_cast<int>(static_cast<std::uint8_t>(p.read_state))},
++        {u"write_state"_s, static_cast<int>(static_cast<std::uint8_t>(p.write_state))}
++    };
++#if TORRENT_ABI_VERSION == 1
++    result.insert(u"estimated_reciprocation_rate"_s, p.estimated_reciprocation_rate);
++    result.insert(u"remote_dl_rate"_s, p.remote_dl_rate);
++    result.insert(u"upload_limit"_s, p.upload_limit);
++    result.insert(u"download_limit"_s, p.download_limit);
++    result.insert(u"load_balancing"_s, static_cast<qint64>(p.load_balancing));
++#elif !defined(QBT_USES_LIBTORRENT2)
++    result.insert(u"deprecated_estimated_reciprocation_rate"_s, p.deprecated_estimated_reciprocation_rate);
++#endif
++#if LIBTORRENT_VERSION_NUM >= 20100
++    result.insert(u"ip"_s, endpointJSON(p.remote_endpoint()));
++    result.insert(u"local_endpoint"_s, endpointJSON(p.local_endpoint()));
++#else
++    result.insert(u"ip"_s, endpointJSON(p.ip));
++    result.insert(u"local_endpoint"_s, endpointJSON(p.local_endpoint));
++#endif
++#if defined(QBT_USES_LIBTORRENT2) && TORRENT_USE_I2P
++    result.insert(u"i2p_destination"_s, I2PAddress());
++#endif
++    return result;
++}
++
+ QString PeerInfo::peerIdClient() const
+ {
+     // when peer ID is not known yet it contains only zero bytes,
+diff --git a/src/base/bittorrent/peerinfo.h b/src/base/bittorrent/peerinfo.h
+index 86f3c0c..53cc065 100644
+--- a/src/base/bittorrent/peerinfo.h
++++ b/src/base/bittorrent/peerinfo.h
+@@ -31,6 +31,8 @@
+ #include <libtorrent/peer_info.hpp>
+ 
+ #include <QCoreApplication>
++#include <QByteArray>
++#include <QJsonObject>
+ 
+ class QBitArray;
+ 
+@@ -44,7 +46,7 @@ namespace BitTorrent
+ 
+     public:
+         PeerInfo() = default;
+-        PeerInfo(const lt::peer_info &nativeInfo, const QBitArray &allPieces);
++        PeerInfo(const lt::peer_info &nativeInfo, const QBitArray &allPieces, QByteArray rawClientName = {});
+ 
+         bool fromDHT() const;
+         bool fromPeX() const;
+@@ -79,6 +81,9 @@ namespace BitTorrent
+         QString I2PAddress() const;
+         QString client() const;
+         QString peerIdClient() const;
++        QByteArray rawPeerId() const;
++        QByteArray rawClientName() const;
++        QJsonObject nativeInfoJSON() const;
+         qreal progress() const;
+         int payloadUpSpeed() const;
+         int payloadDownSpeed() const;
+@@ -97,6 +102,7 @@ namespace BitTorrent
+         void determineFlags();
+ 
+         lt::peer_info m_nativeInfo = {};
++        QByteArray m_rawClientName;
+         qreal m_relevance = 0;
+         QString m_flags;
+         QString m_flagsDescription;
+diff --git a/src/base/bittorrent/session.h b/src/base/bittorrent/session.h
+index b6748de..1bc1a4f 100644
+--- a/src/base/bittorrent/session.h
++++ b/src/base/bittorrent/session.h
+@@ -33,6 +33,8 @@
+ 
+ #include <QtContainerFwd>
+ #include <QObject>
++#include <QJsonArray>
++#include <QJsonObject>
+ 
+ #include "base/pathfwd.h"
+ #include "base/tagset.h"
+@@ -504,6 +506,18 @@ namespace BitTorrent
+ 
+         virtual bool isAntiLeechIgnorePrivateTorrents() const = 0;
+         virtual void setAntiLeechIgnorePrivateTorrents(bool enabled) = 0;
++        virtual QJsonArray antiLeechPeerIdRules() const = 0;
++        virtual void setAntiLeechPeerIdRules(const QJsonArray &rules) = 0;
++        virtual QJsonArray antiLeechClientNameRules() const = 0;
++        virtual void setAntiLeechClientNameRules(const QJsonArray &rules) = 0;
++        virtual QStringList antiLeechIPSubscriptions() const = 0;
++        virtual void setAntiLeechIPSubscriptions(const QStringList &urls) = 0;
++        virtual int antiLeechIPUpdateIntervalMinutes() const = 0;
++        virtual void setAntiLeechIPUpdateIntervalMinutes(int minutes) = 0;
++        virtual bool isAntiLeechBanUnknownPeers() const = 0;
++        virtual void setAntiLeechBanUnknownPeers(bool enabled) = 0;
++        virtual QJsonObject antiLeechStatistics() const = 0;
++        virtual void refreshAntiLeechIPSubscriptions() = 0;
+ 
+     signals:
+         void startupProgressUpdated(int progress);
+diff --git a/src/base/bittorrent/sessionimpl.cpp b/src/base/bittorrent/sessionimpl.cpp
+index f96f9f5..e5e5a2a 100644
+--- a/src/base/bittorrent/sessionimpl.cpp
++++ b/src/base/bittorrent/sessionimpl.cpp
+@@ -644,6 +644,7 @@ SessionImpl::SessionImpl(QObject *parent)
+     , m_torrentContentRemoveOption {BITTORRENT_SESSION_KEY(u"TorrentContentRemoveOption"_s), TorrentContentRemoveOption::Delete}
+     , m_startPaused {BITTORRENT_SESSION_KEY(u"StartPaused"_s)}
+     , m_antiLeechIgnorePrivateTorrents {BITTORRENT_SESSION_KEY(u"AntiLeech/IgnorePrivateTorrents"_s), true}
++    , m_antiLeechBanUnknownPeers {BITTORRENT_SESSION_KEY(u"AntiLeech/BanUnknownPeers"_s), false}
+     , m_shieldSessionState {std::make_shared<ShieldSessionState>()}
+     , m_seedingLimitTimer {new QTimer(this)}
+     , m_resumeDataTimer {new QTimer(this)}
+@@ -663,6 +664,8 @@ SessionImpl::SessionImpl(QObject *parent)
+     };
+     m_shieldSessionState->ignorePrivateTorrents.store(m_antiLeechIgnorePrivateTorrents, std::memory_order_relaxed);
+     m_shieldSessionState->anonymousMode.store(m_isAnonymousModeEnabled, std::memory_order_relaxed);
++    m_shieldSessionState->banUnknownPeers.store(m_antiLeechBanUnknownPeers, std::memory_order_relaxed);
++    m_antiLeechManager = new AntiLeechManager(m_shieldSessionState, this);
+     // It is required to perform async access to libtorrent sequentially
+     m_asyncWorker->setMaxThreadCount(1);
+     m_asyncWorker->setObjectName("SessionImpl m_asyncWorker");
+@@ -5448,6 +5451,73 @@ qint64 SessionImpl::freeDiskSpace() const
+     return m_freeDiskSpace;
+ }
+ 
++QJsonArray SessionImpl::antiLeechPeerIdRules() const
++{
++    return AntiLeechManager::rulesToJsonArray(m_antiLeechManager->peerIdRules());
++}
++
++void SessionImpl::setAntiLeechPeerIdRules(const QJsonArray &rules)
++{
++    m_antiLeechManager->setPeerIdRules(AntiLeechManager::rulesFromJsonArray(rules));
++}
++
++QJsonArray SessionImpl::antiLeechClientNameRules() const
++{
++    return AntiLeechManager::rulesToJsonArray(m_antiLeechManager->clientNameRules());
++}
++
++void SessionImpl::setAntiLeechClientNameRules(const QJsonArray &rules)
++{
++    m_antiLeechManager->setClientNameRules(AntiLeechManager::rulesFromJsonArray(rules));
++}
++
++QStringList SessionImpl::antiLeechIPSubscriptions() const
++{
++    return m_antiLeechManager->ipSubscriptions();
++}
++
++void SessionImpl::setAntiLeechIPSubscriptions(const QStringList &urls)
++{
++    m_antiLeechManager->setIPSubscriptions(urls);
++}
++
++int SessionImpl::antiLeechIPUpdateIntervalMinutes() const
++{
++    return m_antiLeechManager->ipUpdateIntervalMinutes();
++}
++
++void SessionImpl::setAntiLeechIPUpdateIntervalMinutes(const int minutes)
++{
++    m_antiLeechManager->setIPUpdateIntervalMinutes(minutes);
++}
++
++bool SessionImpl::isAntiLeechBanUnknownPeers() const
++{
++    return m_antiLeechBanUnknownPeers;
++}
++
++void SessionImpl::setAntiLeechBanUnknownPeers(const bool enabled)
++{
++    m_antiLeechBanUnknownPeers = enabled;
++    m_shieldSessionState->banUnknownPeers.store(enabled, std::memory_order_relaxed);
++}
++
++QJsonObject SessionImpl::antiLeechStatistics() const
++{
++    return {
++        {u"rejected_peers"_s, static_cast<qint64>(m_antiLeechManager->rejectedPeerCount())},
++        {u"ip_ranges"_s, static_cast<qint64>(m_antiLeechManager->loadedIPRuleCount())},
++        {u"updating"_s, m_antiLeechManager->isUpdatingIPSubscriptions()},
++        {u"last_update"_s, m_antiLeechManager->lastIPUpdateTime().toString(Qt::ISODate)},
++        {u"last_error"_s, m_antiLeechManager->lastIPUpdateError()}
++    };
++}
++
++void SessionImpl::refreshAntiLeechIPSubscriptions()
++{
++    m_antiLeechManager->refreshIPSubscriptions();
++}
++
+ bool SessionImpl::isAntiLeechIgnorePrivateTorrents() const
+ {
+     return m_antiLeechIgnorePrivateTorrents;
+diff --git a/src/base/bittorrent/sessionimpl.h b/src/base/bittorrent/sessionimpl.h
+index ecd449d..613ef0b 100644
+--- a/src/base/bittorrent/sessionimpl.h
++++ b/src/base/bittorrent/sessionimpl.h
+@@ -58,6 +58,7 @@
+ #include "session.h"
+ #include "sessionstatus.h"
+ #include "shieldstate.h"
++#include "antileechmanager.h"
+ #include "torrentinfo.h"
+ 
+ class QString;
+@@ -483,6 +484,18 @@ namespace BitTorrent
+ 
+         bool isAntiLeechIgnorePrivateTorrents() const override;
+         void setAntiLeechIgnorePrivateTorrents(bool enabled) override;
++        QJsonArray antiLeechPeerIdRules() const override;
++        void setAntiLeechPeerIdRules(const QJsonArray &rules) override;
++        QJsonArray antiLeechClientNameRules() const override;
++        void setAntiLeechClientNameRules(const QJsonArray &rules) override;
++        QStringList antiLeechIPSubscriptions() const override;
++        void setAntiLeechIPSubscriptions(const QStringList &urls) override;
++        int antiLeechIPUpdateIntervalMinutes() const override;
++        void setAntiLeechIPUpdateIntervalMinutes(int minutes) override;
++        bool isAntiLeechBanUnknownPeers() const override;
++        void setAntiLeechBanUnknownPeers(bool enabled) override;
++        QJsonObject antiLeechStatistics() const override;
++        void refreshAntiLeechIPSubscriptions() override;
+ 
+         // Torrent interface
+         void handleTorrentResumeDataRequested(const TorrentImpl *torrent);
+@@ -823,8 +836,10 @@ namespace BitTorrent
+         CachedSettingValue<TorrentContentRemoveOption> m_torrentContentRemoveOption;
+         SettingValue<bool> m_startPaused;
+         CachedSettingValue<bool> m_antiLeechIgnorePrivateTorrents;
++        CachedSettingValue<bool> m_antiLeechBanUnknownPeers;
+ 
+         std::shared_ptr<ShieldSessionState> m_shieldSessionState;
++        AntiLeechManager *m_antiLeechManager = nullptr;
+ 
+         lt::session *m_nativeSession = nullptr;
+         NativeSessionExtension *m_nativeSessionExtension = nullptr;
+diff --git a/src/base/bittorrent/shieldstate.h b/src/base/bittorrent/shieldstate.h
+index 171b12a..06c18a6 100644
+--- a/src/base/bittorrent/shieldstate.h
++++ b/src/base/bittorrent/shieldstate.h
+@@ -28,23 +28,163 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
++#include <array>
+ #include <atomic>
++#include <iterator>
++#include <memory>
++#include <map>
++#include <mutex>
++#include <utility>
++#include <vector>
+ 
+ #include <QtTypes>
++#include <QList>
++#include <QByteArray>
++#include <QRegularExpression>
++#include <QString>
++#include <QStringView>
+ 
+ namespace BitTorrent
+ {
++    enum class AntiLeechMatchType : int
++    {
++        StartsWith = 0,
++        EndsWith = 1,
++        Contains = 2,
++        Equals = 3,
++        Regex = 4
++    };
++
++    struct AntiLeechRule
++    {
++        AntiLeechMatchType matchType = AntiLeechMatchType::Contains;
++        QString pattern;
++        bool enabled = true;
++
++        friend bool operator==(const AntiLeechRule &, const AntiLeechRule &) = default;
++    };
++
++    struct CompiledAntiLeechRule
++    {
++        AntiLeechMatchType matchType = AntiLeechMatchType::Contains;
++        QString pattern;
++        QRegularExpression regex;
++
++        bool matches(const QStringView value) const
++        {
++            switch (matchType)
++            {
++            case AntiLeechMatchType::StartsWith:
++                return value.startsWith(pattern, Qt::CaseSensitive);
++            case AntiLeechMatchType::EndsWith:
++                return value.endsWith(pattern, Qt::CaseSensitive);
++            case AntiLeechMatchType::Contains:
++                return value.contains(pattern, Qt::CaseSensitive);
++            case AntiLeechMatchType::Equals:
++                return (value == pattern);
++            case AntiLeechMatchType::Regex:
++                return regex.isValid() && regex.matchView(value).hasMatch();
++            }
++            return false;
++        }
++    };
++
++    struct ShieldFilterSnapshot
++    {
++        using IPv4Range = std::pair<quint32, quint32>;
++        using IPv6Address = std::array<quint8, 16>;
++        using IPv6Range = std::pair<IPv6Address, IPv6Address>;
++
++        quint64 version = 0;
++        QList<CompiledAntiLeechRule> peerIdRules;
++        QList<CompiledAntiLeechRule> clientNameRules;
++        std::vector<IPv4Range> ipv4Ranges;
++        std::vector<IPv6Range> ipv6Ranges;
++
++        bool matchesIPv4(const quint32 ip) const
++        {
++            const auto it = std::upper_bound(ipv4Ranges.cbegin(), ipv4Ranges.cend(), ip
++                , [](const quint32 target, const IPv4Range &range)
++            {
++                return target < range.first;
++            });
++            if (it == ipv4Ranges.cbegin())
++                return false;
++
++            const auto &range = *std::prev(it);
++            return (ip >= range.first) && (ip <= range.second);
++        }
++
++        bool matchesIPv6(const IPv6Address &ip) const
++        {
++            const auto it = std::upper_bound(ipv6Ranges.cbegin(), ipv6Ranges.cend(), ip
++                , [](const IPv6Address &target, const IPv6Range &range)
++            {
++                return target < range.first;
++            });
++            if (it == ipv6Ranges.cbegin())
++                return false;
++
++            const auto &range = *std::prev(it);
++            return (ip >= range.first) && (ip <= range.second);
++        }
++
++        bool matchesPeerId(const QStringView peerId) const
++        {
++            return std::any_of(peerIdRules.cbegin(), peerIdRules.cend()
++                , [peerId](const CompiledAntiLeechRule &rule) { return rule.matches(peerId); });
++        }
++
++        bool matchesClientName(const QStringView clientName) const
++        {
++            return std::any_of(clientNameRules.cbegin(), clientNameRules.cend()
++                , [clientName](const CompiledAntiLeechRule &rule) { return rule.matches(clientName); });
++        }
++    };
++
+     struct ShieldTorrentState
+     {
++        struct PeerHandshake
++        {
++            QByteArray clientName;
++        };
++
+         std::atomic<bool> isPrivate {false};
+         std::atomic<bool> hasMetadata {false};
+         std::atomic<quint64> rejectedPeerCount {0};
++        mutable std::mutex peersMutex;
++        std::map<std::string, std::shared_ptr<PeerHandshake>> activePeers;
++
++        QByteArray rawClientName(const std::string &endpoint) const
++        {
++            const std::scoped_lock lock {peersMutex};
++            const auto it = activePeers.find(endpoint);
++            return (it != activePeers.end()) ? it->second->clientName : QByteArray {};
++        }
+     };
+ 
+     struct ShieldSessionState
+     {
+         std::atomic<bool> ignorePrivateTorrents {true};
+         std::atomic<bool> anonymousMode {false};
++        std::atomic<bool> banUnknownPeers {false};
+         std::atomic<quint64> rejectedPeerCount {0};
++
++        std::shared_ptr<const ShieldFilterSnapshot> snapshot() const
++        {
++            const std::scoped_lock lock {m_snapshotMutex};
++            return m_snapshot;
++        }
++
++        void setSnapshot(std::shared_ptr<const ShieldFilterSnapshot> snapshot)
++        {
++            const std::scoped_lock lock {m_snapshotMutex};
++            m_snapshot = std::move(snapshot);
++        }
++
++    private:
++        mutable std::mutex m_snapshotMutex;
++        std::shared_ptr<const ShieldFilterSnapshot> m_snapshot;
+     };
+ }
+diff --git a/src/base/bittorrent/torrentimpl.cpp b/src/base/bittorrent/torrentimpl.cpp
+index 1952331..5cfb843 100644
+--- a/src/base/bittorrent/torrentimpl.cpp
++++ b/src/base/bittorrent/torrentimpl.cpp
+@@ -393,7 +393,7 @@ TorrentImpl::TorrentImpl(SessionImpl *session, const lt::torrent_handle &nativeH
+     if (m_shieldState && hasMetadata())
+     {
+         m_shieldState->isPrivate.store(isPrivate(), std::memory_order_relaxed);
+-        m_shieldState->hasMetadata.store(true, std::memory_order_relaxed);
++        m_shieldState->hasMetadata.store(true, std::memory_order_release);
+     }
+ 
+     m_addedTime = QDateTime::fromSecsSinceEpoch(m_nativeStatus.added_time);
+@@ -1911,7 +1911,7 @@ void TorrentImpl::endReceivedMetadataHandling(const Path &savePath, const PathLi
+     if (m_shieldState)
+     {
+         m_shieldState->isPrivate.store(isPrivate(), std::memory_order_relaxed);
+-        m_shieldState->hasMetadata.store(true, std::memory_order_relaxed);
++        m_shieldState->hasMetadata.store(true, std::memory_order_release);
+     }
+     m_filePriorities.reserve(filesCount());
+     const auto nativeIndexes = m_torrentInfo.nativeIndexes();
+@@ -2923,7 +2923,7 @@ nonstd::expected<void, QString> TorrentImpl::exportToFile(const Path &path) cons
+ 
+ QFuture<QList<PeerInfo>> TorrentImpl::fetchPeerInfo() const
+ {
+-    return invokeAsync([nativeHandle = m_nativeHandle, allPieces = pieces()]() -> QList<PeerInfo>
++    return invokeAsync([nativeHandle = m_nativeHandle, allPieces = pieces(), shieldState = m_shieldState]() -> QList<PeerInfo>
+     {
+         try
+         {
+@@ -2932,7 +2932,15 @@ QFuture<QList<PeerInfo>> TorrentImpl::fetchPeerInfo() const
+             QList<PeerInfo> peers;
+             peers.reserve(static_cast<decltype(peers)::size_type>(nativePeers.size()));
+             for (const lt::peer_info &peer : nativePeers)
+-                peers.append(PeerInfo(peer, allPieces));
++            {
++#if LIBTORRENT_VERSION_NUM >= 20100
++                const auto endpoint = peer.remote_endpoint();
++#else
++                const auto &endpoint = peer.ip;
++#endif
++                const auto key = endpoint.address().to_string() + ":" + std::to_string(endpoint.port());
++                peers.append(PeerInfo(peer, allPieces, shieldState ? shieldState->rawClientName(key) : QByteArray {}));
++            }
+             return peers;
+         }
+         catch (const std::exception &) {}

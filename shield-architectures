@@ -1,0 +1,14 @@
+x86
+x86_64
+armhf
+armv7
+aarch64
+s390x
+powerpc
+ppc64el
+mips
+mipsel
+mips64
+mips64el
+riscv64
+loongarch64

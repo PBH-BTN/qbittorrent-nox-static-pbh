@@ -24,3 +24,15 @@ docs/npm-debug.log*
 docs/yarn-debug.log*
 docs/yarn-error.log*
 .claude/settings.local.json
+
+# ShieldEdition local worktrees, build & package outputs
+.work/
+/qbittorrent-[0-9]*.[0-9]*.[0-9]*
+qbt-build/
+dist/
+env.custom
+*.deb
+*.spk
+*.fpk
+__pycache__/
+*.py[cod]

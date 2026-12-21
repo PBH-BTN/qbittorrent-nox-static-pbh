@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Thu, 10 Dec 2026 05:56:26 +0800
+Subject: [PATCH] Shield: Expose validated anti-leech preferences and raw peer
+ API data
+
+---
+ src/webui/api/appcontroller.cpp  | 95 ++++++++++++++++++++++++++++++++
+ src/webui/api/synccontroller.cpp |  3 +
+ 2 files changed, 98 insertions(+)
+
+diff --git a/src/webui/api/appcontroller.cpp b/src/webui/api/appcontroller.cpp
+index a9e8c1e..cf5632a 100644
+--- a/src/webui/api/appcontroller.cpp
++++ b/src/webui/api/appcontroller.cpp
+@@ -38,6 +38,7 @@
+ #include <QDebug>
+ #include <QDir>
+ #include <QDirIterator>
++#include <QHostAddress>
+ #include <QJsonArray>
+ #include <QJsonDocument>
+ #include <QJsonObject>
+@@ -286,6 +287,19 @@ void AppController::preferencesAction()
+     data[u"ip_filter_trackers"_s] = session->isTrackerFilteringEnabled();
+     data[u"banned_IPs"_s] = session->bannedIPs().join(u'\n');
+ 
++    // Anti-Leech
++    data[u"shield_ignore_private_torrents"_s] = session->isAntiLeechIgnorePrivateTorrents();
++    data[u"shield_peer_id_rules"_s] = session->antiLeechPeerIdRules();
++    data[u"shield_client_name_rules"_s] = session->antiLeechClientNameRules();
++    data[u"shield_ip_subscriptions"_s] = QJsonArray::fromStringList(session->antiLeechIPSubscriptions());
++    data[u"shield_ip_update_interval"_s] = session->antiLeechIPUpdateIntervalMinutes();
++    data[u"shield_ban_unknown_peers"_s] = session->isAntiLeechBanUnknownPeers();
++    data[u"shield_shadow_ban_enabled"_s] = session->isAntiLeechShadowBanEnabled();
++    data[u"shield_shadow_banned_ips"_s] = QJsonArray::fromStringList(session->antiLeechShadowBannedIPs());
++    const QJsonObject shieldStatistics = session->antiLeechStatistics();
++    data[u"shield_statistics"_s] = shieldStatistics;
++    data[u"shield_rejected_peers"_s] = shieldStatistics.value(u"rejected_peers"_s);
++
+     // Speed
+     // Global Rate Limits
+     data[u"dl_limit"_s] = session->globalDownloadSpeedLimit();
+@@ -549,6 +563,69 @@ void AppController::setPreferencesAction()
+     auto *session = BitTorrent::Session::instance();
+     const QVariantHash m = QJsonDocument::fromJson(params()[u"json"_s].toUtf8()).toVariant().toHash();
+ 
++    // Validate Shield rules before changing any preferences.
++    const QJsonObject shieldPreferences = QJsonObject::fromVariantHash(m);
++    for (const QString &key : {u"shield_ignore_private_torrents"_s, u"shield_ban_unknown_peers"_s
++            , u"shield_shadow_ban_enabled"_s})
++    {
++        if (shieldPreferences.contains(key) && !shieldPreferences.value(key).isBool())
++            throw APIError(APIErrorType::BadParams, tr("Invalid Anti-Leech checkbox value."));
++    }
++    for (const QString &key : {u"shield_peer_id_rules"_s, u"shield_client_name_rules"_s})
++    {
++        if (!shieldPreferences.contains(key))
++            continue;
++
++        const QJsonValue value = shieldPreferences.value(key);
++        if (!value.isArray())
++            throw APIError(APIErrorType::BadParams, tr("Peer filters must be arrays."));
++
++        for (const QJsonValue &entry : value.toArray())
++        {
++            const QJsonObject rule = entry.toObject();
++            const QString type = rule.value(u"matchType"_s).toString();
++            const QString pattern = rule.value(u"pattern"_s).toString();
++            if (!entry.isObject() || !rule.value(u"pattern"_s).isString() || pattern.isEmpty()
++                    || !QStringList {u"startswith"_s, u"endswith"_s, u"contains"_s, u"equals"_s, u"regex"_s}.contains(type)
++                    || (rule.contains(u"comment"_s) && !rule.value(u"comment"_s).isString())
++                    || (rule.contains(u"enabled"_s) && !rule.value(u"enabled"_s).isBool()))
++            {
++                throw APIError(APIErrorType::BadParams, tr("Invalid peer filter."));
++            }
++            if ((type == u"regex") && !QRegularExpression(pattern).isValid())
++                throw APIError(APIErrorType::BadParams, tr("Invalid peer filter regular expression."));
++        }
++    }
++    if (shieldPreferences.contains(u"shield_ip_subscriptions"_s))
++    {
++        const QJsonValue subscriptions = shieldPreferences.value(u"shield_ip_subscriptions"_s);
++        if (!subscriptions.isArray())
++            throw APIError(APIErrorType::BadParams, tr("IP subscriptions must be an array."));
++        for (const QJsonValue &url : subscriptions.toArray())
++        {
++            if (!url.isString() || !Net::DownloadManager::hasSupportedScheme(url.toString()))
++                throw APIError(APIErrorType::BadParams, tr("Invalid IP subscription URL."));
++        }
++    }
++    if (shieldPreferences.contains(u"shield_ip_update_interval"_s))
++    {
++        const QJsonValue interval = shieldPreferences.value(u"shield_ip_update_interval"_s);
++        const int minutes = interval.toInt(-1);
++        if (!interval.isDouble() || (minutes < 0) || (minutes > 10080) || (interval.toDouble() != minutes))
++            throw APIError(APIErrorType::BadParams, tr("Invalid IP subscription update interval."));
++    }
++    if (shieldPreferences.contains(u"shield_shadow_banned_ips"_s))
++    {
++        const QJsonValue addresses = shieldPreferences.value(u"shield_shadow_banned_ips"_s);
++        if (!addresses.isArray())
++            throw APIError(APIErrorType::BadParams, tr("Shadow ban addresses must be an array."));
++        for (const QJsonValue &address : addresses.toArray())
++        {
++            if (!address.isString() || QHostAddress(address.toString()).isNull())
++                throw APIError(APIErrorType::BadParams, tr("Invalid shadow ban IP address."));
++        }
++    }
++
+     QVariantHash::ConstIterator it;
+     const auto hasKey = [&it, &m](const QString &key) -> bool
+     {
+@@ -822,6 +899,24 @@ void AppController::setPreferencesAction()
+     if (hasKey(u"banned_IPs"_s))
+         session->setBannedIPs(it.value().toString().split(u'\n', Qt::SkipEmptyParts));
+ 
++    // Anti-Leech
++    if (hasKey(u"shield_ignore_private_torrents"_s))
++        session->setAntiLeechIgnorePrivateTorrents(it.value().toBool());
++    if (hasKey(u"shield_peer_id_rules"_s))
++        session->setAntiLeechPeerIdRules(QJsonArray::fromVariantList(it.value().toList()));
++    if (hasKey(u"shield_client_name_rules"_s))
++        session->setAntiLeechClientNameRules(QJsonArray::fromVariantList(it.value().toList()));
++    if (hasKey(u"shield_ip_update_interval"_s))
++        session->setAntiLeechIPUpdateIntervalMinutes(it.value().toInt());
++    if (hasKey(u"shield_ip_subscriptions"_s))
++        session->setAntiLeechIPSubscriptions(it.value().toStringList());
++    if (hasKey(u"shield_ban_unknown_peers"_s))
++        session->setAntiLeechBanUnknownPeers(it.value().toBool());
++    if (hasKey(u"shield_shadow_banned_ips"_s))
++        session->setAntiLeechShadowBannedIPs(it.value().toStringList());
++    if (hasKey(u"shield_shadow_ban_enabled"_s))
++        session->setAntiLeechShadowBanEnabled(it.value().toBool());
++
+     // Speed
+     // Global Rate Limits
+     if (hasKey(u"dl_limit"_s))
+diff --git a/src/webui/api/synccontroller.cpp b/src/webui/api/synccontroller.cpp
+index 6075de1..30de6a3 100644
+--- a/src/webui/api/synccontroller.cpp
++++ b/src/webui/api/synccontroller.cpp
+@@ -854,6 +854,9 @@ void SyncController::torrentPeersAction()
+         }
+ 
+         peer[KEY_PEER_CONTRIBUTION] = contribution;
++        peer[u"ext_raw_peer_id_client"_s] = QString::fromLatin1(pi.rawPeerId().toBase64());
++        peer[u"ext_raw_peer_name_client"_s] = QString::fromLatin1(pi.rawClientName().toBase64());
++        peer[u"ext_peer_info"_s] = pi.nativeInfoJSON();
+ 
+         if (torrent->hasMetadata())
+         {

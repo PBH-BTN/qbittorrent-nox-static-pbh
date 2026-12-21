@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Thu, 10 Dec 2026 05:56:25 +0800
+Subject: [PATCH] Shield: Invalidate removed IP subscriptions and drop unused
+ snapshot versions
+
+---
+ src/base/bittorrent/antileechmanager.cpp | 36 ++++++++++--------------
+ src/base/bittorrent/antileechmanager.h   |  2 --
+ src/base/bittorrent/shieldstate.h        |  1 -
+ 3 files changed, 15 insertions(+), 24 deletions(-)
+
+diff --git a/src/base/bittorrent/antileechmanager.cpp b/src/base/bittorrent/antileechmanager.cpp
+index 0835949..8056d12 100644
+--- a/src/base/bittorrent/antileechmanager.cpp
++++ b/src/base/bittorrent/antileechmanager.cpp
+@@ -303,29 +303,29 @@ void AntiLeechManager::setIPSubscriptions(const QStringList &urls)
+             cleaned.append(trimmed);
+     }
+ 
+-    if (cleaned == m_ipSubscriptions)
++    if ((cleaned.size() == m_ipSubscriptions.size())
++        && std::is_permutation(cleaned.cbegin(), cleaned.cend(), m_ipSubscriptions.cbegin()))
+         return;
+ 
+     m_ipSubscriptions = cleaned;
+     m_ipSubscriptionsSetting = cleaned;
+ 
++    ++m_refreshGeneration;
++    ++m_parseGeneration;
++    m_isUpdatingIPSubscriptions = false;
++    m_ipv4Ranges.clear();
++    m_ipv6Ranges.clear();
++    m_loadedIPRuleCount = 0;
++    m_lastIPUpdateTime = {};
++    m_lastIPUpdateError.clear();
++    static_cast<void>(Utils::Fs::removeFile(cacheFilePath()));
++    publishSnapshot();
++    restartUpdateTimer();
++    emit ipSubscriptionsUpdated(0);
++
+     if (m_ipSubscriptions.isEmpty())
+-    {
+-        ++m_refreshGeneration;
+-        ++m_parseGeneration;
+-        m_isUpdatingIPSubscriptions = false;
+-        m_ipv4Ranges.clear();
+-        m_ipv6Ranges.clear();
+-        m_loadedIPRuleCount = 0;
+-        m_lastIPUpdateError.clear();
+-        Utils::Fs::removeFile(cacheFilePath());
+-        publishSnapshot();
+-        restartUpdateTimer();
+-        emit ipSubscriptionsUpdated(0);
+         return;
+-    }
+ 
+-    restartUpdateTimer();
+     refreshIPSubscriptions();
+ }
+ 
+@@ -452,11 +452,6 @@ void AntiLeechManager::refreshIPSubscriptions()
+     }
+ }
+ 
+-void AntiLeechManager::bumpSnapshotVersion()
+-{
+-    publishSnapshot();
+-}
+-
+ QString AntiLeechManager::matchTypeToString(const AntiLeechMatchType type)
+ {
+     switch (type)
+@@ -570,7 +565,6 @@ void AntiLeechManager::publishSnapshot()
+         return;
+ 
+     auto snapshot = std::make_shared<ShieldFilterSnapshot>();
+-    snapshot->version = ++m_snapshotVersion;
+     snapshot->peerIdRules = compileRules(m_peerIdRules);
+     snapshot->clientNameRules = compileRules(m_clientNameRules);
+     snapshot->ipv4Ranges = m_ipv4Ranges;
+diff --git a/src/base/bittorrent/antileechmanager.h b/src/base/bittorrent/antileechmanager.h
+index c77509b..f0c329e 100644
+--- a/src/base/bittorrent/antileechmanager.h
++++ b/src/base/bittorrent/antileechmanager.h
+@@ -75,7 +75,6 @@ namespace BitTorrent
+         QString lastIPUpdateError() const;
+ 
+         void refreshIPSubscriptions();
+-        void bumpSnapshotVersion();
+ 
+         static QString matchTypeToString(AntiLeechMatchType type);
+         static std::optional<AntiLeechMatchType> matchTypeFromString(const QString &str);
+@@ -106,7 +105,6 @@ namespace BitTorrent
+         std::vector<ShieldFilterSnapshot::IPv4Range> m_ipv4Ranges;
+         std::vector<ShieldFilterSnapshot::IPv6Range> m_ipv6Ranges;
+ 
+-        quint64 m_snapshotVersion = 1;
+         quint64 m_refreshGeneration = 0;
+         quint64 m_parseGeneration = 0;
+         qsizetype m_loadedIPRuleCount = 0;
+diff --git a/src/base/bittorrent/shieldstate.h b/src/base/bittorrent/shieldstate.h
+index 11aca2b..8f0e825 100644
+--- a/src/base/bittorrent/shieldstate.h
++++ b/src/base/bittorrent/shieldstate.h
+@@ -99,7 +99,6 @@ namespace BitTorrent
+         using IPv6Address = std::array<quint8, 16>;
+         using IPv6Range = std::pair<IPv6Address, IPv6Address>;
+ 
+-        quint64 version = 0;
+         QList<CompiledAntiLeechRule> peerIdRules;
+         QList<CompiledAntiLeechRule> clientNameRules;
+         std::vector<IPv4Range> ipv4Ranges;
