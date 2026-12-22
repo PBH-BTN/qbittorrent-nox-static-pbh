@@ -1,0 +1,660 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Tue, 22 Dec 2026 20:04:54 +0000
+Subject: [PATCH] Shield: Add native AutoSTUN settings tab
+
+---
+ src/gui/CMakeLists.txt        |   2 +
+ src/gui/autostunsettings.cpp  | 350 ++++++++++++++++++++++++++++++++++
+ src/gui/autostunsettings.h    |  72 +++++++
+ src/gui/optionsdialog.cpp     |  11 ++
+ src/gui/optionsdialog.h       |   2 +
+ src/lang/qbittorrent_zh_CN.ts | 123 ++++++++++++
+ 6 files changed, 560 insertions(+)
+ create mode 100644 src/gui/autostunsettings.cpp
+ create mode 100644 src/gui/autostunsettings.h
+
+diff --git a/src/gui/CMakeLists.txt b/src/gui/CMakeLists.txt
+index 05fe1f8..7e2359a 100644
+--- a/src/gui/CMakeLists.txt
++++ b/src/gui/CMakeLists.txt
+@@ -46,6 +46,7 @@ add_library(qbt_gui STATIC
+     addtorrentparamswidget.h
+     advancedsettings.h
+     shieldsettings.h
++    autostunsettings.h
+     autoexpandabledialog.h
+     banlistoptionsdialog.h
+     color.h
+@@ -158,6 +159,7 @@ add_library(qbt_gui STATIC
+     addtorrentparamswidget.cpp
+     advancedsettings.cpp
+     shieldsettings.cpp
++    autostunsettings.cpp
+     autoexpandabledialog.cpp
+     banlistoptionsdialog.cpp
+     cookiesdialog.cpp
+diff --git a/src/gui/autostunsettings.cpp b/src/gui/autostunsettings.cpp
+new file mode 100644
+index 0000000..975088e
+--- /dev/null
++++ b/src/gui/autostunsettings.cpp
+@@ -0,0 +1,350 @@
++/*
++ * Bittorrent Client using Qt and libtorrent.
++ * Copyright (C) 2026  qBittorrent-ShieldEdition Contributors
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
++ *
++ * In addition, as a special exception, the copyright holders give permission to
++ * link this program with the OpenSSL project's "OpenSSL" library (or with
++ * modified versions of it that use the same license as the "OpenSSL" library),
++ * and distribute the linked executables. You must obey the GNU General Public
++ * License in all respects for all of the code used other than "OpenSSL".  If you
++ * modify file(s), you may extend this exception to your version of the file(s),
++ * but you are not obligated to do so. If you do not wish to do so, delete this
++ * exception statement from your version.
++ */
++
++#include "autostunsettings.h"
++
++#include <QCheckBox>
++#include <QComboBox>
++#include <QFormLayout>
++#include <QGroupBox>
++#include <QHBoxLayout>
++#include <QJsonArray>
++#include <QJsonObject>
++#include <QLabel>
++#include <QMessageBox>
++#include <QPlainTextEdit>
++#include <QPushButton>
++#include <QRegularExpression>
++#include <QSpinBox>
++#include <QStringList>
++#include <QTabWidget>
++#include <QTimer>
++#include <QVBoxLayout>
++
++#include "base/bittorrent/autostun.h"
++#include "base/bittorrent/session.h"
++
++using namespace Qt::Literals::StringLiterals;
++
++namespace
++{
++    QString joinLines(const QJsonArray &items)
++    {
++        QStringList result;
++        result.reserve(items.size());
++        for (const auto &item : items)
++            result.append(item.toString());
++        return result.join(u'\n');
++    }
++
++    QJsonArray parseLines(const QPlainTextEdit *editor)
++    {
++        QJsonArray result;
++        for (const QString &line : editor->toPlainText().split(u'\n'))
++        {
++            const QString value = line.trimmed();
++            if (!value.isEmpty())
++                result.append(value);
++        }
++        return result;
++    }
++
++    bool validateServerList(const QJsonArray &servers)
++    {
++        if (servers.isEmpty() || (servers.size() > 16))
++            return false;
++        static const QRegularExpression host(uR"(^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?:[0-9]{1,5}\z)"_s);
++        for (const auto &item : servers)
++        {
++            const QString name = item.toString();
++            bool ok = false;
++            const uint port = name.section(u':', 1).toUInt(&ok);
++            if (!host.match(name).hasMatch() || !ok || (port == 0) || (port > 65535))
++                return false;
++        }
++        return true;
++    }
++
++    QString formatState(const QString &state)
++    {
++        if (state == u"mapped")
++            return AutoStunSettings::tr("Mapped");
++        if (state == u"probing")
++            return AutoStunSettings::tr("Probing");
++        if (state == u"disabled")
++            return AutoStunSettings::tr("Off");
++        if (state == u"unstable")
++            return AutoStunSettings::tr("Unstable");
++        if (state == u"retrying")
++            return AutoStunSettings::tr("Retrying");
++        if (state == u"alive")
++            return AutoStunSettings::tr("Alive");
++        if (state == u"expired")
++            return AutoStunSettings::tr("Expired");
++        return u"—"_s;
++    }
++
++    QString formatPort(const int port)
++    {
++        return (port > 0) ? QString::number(port) : u"—"_s;
++    }
++}
++
++AutoStunSettings::AutoStunSettings(QWidget *parent)
++    : QWidget(parent)
++{
++    const QJsonObject cfg = AutoStun::config();
++
++    auto *layout = new QVBoxLayout(this);
++    m_enabled = new QCheckBox(tr("Enable IPv4 NAT traversal"), this);
++    m_enabled->setChecked(cfg.value(u"enabled").toBool(false));
++    layout->addWidget(m_enabled);
++
++    auto *notice = new QLabel(tr("Probes contact the servers below directly. Proxy and anonymous modes suspend probing. I2P is excluded."), this);
++    notice->setWordWrap(true);
++    layout->addWidget(notice);
++
++    m_tabs = new QTabWidget(this);
++    layout->addWidget(m_tabs);
++
++    // Status tab
++    auto *statusTab = new QWidget(m_tabs);
++    m_tabs->addTab(statusTab, tr("Status"));
++    auto *statusTabLayout = new QVBoxLayout(statusTab);
++
++    auto *strategyRow = new QFormLayout;
++    m_strategy = new QComboBox(statusTab);
++    m_strategy->addItem(tr("Automatic — Tracker prefers TCP, DHT prefers uTP"), u"auto"_s);
++    m_strategy->addItem(u"TCP"_s, u"tcp"_s);
++    m_strategy->addItem(u"uTP"_s, u"utp"_s);
++    const int strategyIndex = m_strategy->findData(cfg.value(u"strategy").toString(u"auto"_s));
++    m_strategy->setCurrentIndex((strategyIndex >= 0) ? strategyIndex : 0);
++    strategyRow->addRow(tr("Announce preference"), m_strategy);
++    statusTabLayout->addLayout(strategyRow);
++
++    auto *statusGroup = new QGroupBox(tr("Mapping status"), statusTab);
++    auto *statusGroupLayout = new QVBoxLayout(statusGroup);
++    m_status = new QPlainTextEdit(statusGroup);
++    m_status->setReadOnly(true);
++    statusGroupLayout->addWidget(m_status);
++
++    auto *statusHint = new QLabel(tr("A mapping does not confirm inbound connectivity. Different TCP and UDP ports can limit peer connectivity."), statusGroup);
++    statusHint->setWordWrap(true);
++    statusGroupLayout->addWidget(statusHint);
++
++    auto *refreshRow = new QHBoxLayout;
++    m_refresh = new QPushButton(tr("Probe saved servers now"), statusGroup);
++    refreshRow->addWidget(m_refresh);
++    refreshRow->addStretch();
++    statusGroupLayout->addLayout(refreshRow);
++    statusTabLayout->addWidget(statusGroup);
++
++    // Servers tab
++    m_serversTab = new QWidget(m_tabs);
++    m_tabs->addTab(m_serversTab, tr("Servers"));
++    auto *serversLayout = new QVBoxLayout(m_serversTab);
++    serversLayout->addWidget(new QLabel(tr("Servers — one host:port per line"), m_serversTab));
++
++    const auto addServerEditor = [this, serversLayout](const QString &label, const QJsonArray &values) -> QPlainTextEdit *
++    {
++        serversLayout->addWidget(new QLabel(label, m_serversTab));
++        auto *editor = new QPlainTextEdit(joinLines(values), m_serversTab);
++        editor->setLineWrapMode(QPlainTextEdit::NoWrap);
++        serversLayout->addWidget(editor);
++        return editor;
++    };
++
++    m_tcpServers = addServerEditor(u"TCP STUN"_s, cfg.value(u"tcp_servers").toArray());
++    m_udpServers = addServerEditor(u"UDP STUN"_s, cfg.value(u"udp_servers").toArray());
++    m_tcpKeepaliveServers = addServerEditor(tr("TCP keepalive — HTTP/1.1 HEAD"), cfg.value(u"tcp_keepalive_servers").toArray());
++    m_udpKeepaliveServers = addServerEditor(tr("UDP keepalive — STUN Binding"), cfg.value(u"udp_keepalive_servers").toArray());
++
++    auto *defaultsRow = new QHBoxLayout;
++    auto *defaultsButton = new QPushButton(tr("Restore default servers"), m_serversTab);
++    defaultsRow->addWidget(defaultsButton);
++    defaultsRow->addStretch();
++    serversLayout->addLayout(defaultsRow);
++
++    // Intervals tab
++    auto *intervalsTab = new QWidget(m_tabs);
++    m_tabs->addTab(intervalsTab, tr("Intervals"));
++    auto *intervalsLayout = new QVBoxLayout(intervalsTab);
++    auto *intervalsGroup = new QGroupBox(tr("Intervals in seconds"), intervalsTab);
++    auto *intervalsForm = new QFormLayout(intervalsGroup);
++
++    const auto addIntervalSpin = [intervalsGroup, intervalsForm](const QString &label, const int value) -> QSpinBox *
++    {
++        auto *spin = new QSpinBox(intervalsGroup);
++        spin->setRange(5, 3600);
++        spin->setValue(value);
++        intervalsForm->addRow(label, spin);
++        return spin;
++    };
++
++    m_tcpKeepaliveInterval = addIntervalSpin(tr("TCP keepalive"), cfg.value(u"tcp_keepalive_interval").toInt(30));
++    m_udpKeepaliveInterval = addIntervalSpin(tr("UDP keepalive"), cfg.value(u"udp_keepalive_interval").toInt(15));
++    m_refreshInterval = addIntervalSpin(tr("STUN refresh"), cfg.value(u"refresh_interval").toInt(300));
++    intervalsLayout->addWidget(intervalsGroup);
++    intervalsLayout->addStretch();
++
++    m_cooldown = new QTimer(this);
++    m_cooldown->setSingleShot(true);
++    connect(m_cooldown, &QTimer::timeout, this, [this] { m_refresh->setEnabled(true); });
++    connect(m_refresh, &QPushButton::clicked, this, &AutoStunSettings::triggerRefresh);
++    connect(defaultsButton, &QPushButton::clicked, this, &AutoStunSettings::restoreDefaults);
++
++    auto *pollTimer = new QTimer(this);
++    connect(pollTimer, &QTimer::timeout, this, [this]
++    {
++        if (isVisible())
++            updateStatus();
++    });
++    pollTimer->start(3000);
++    updateStatus();
++
++    connect(this, &AutoStunSettings::settingsChanged, this, [this] { m_dirty = true; });
++    connect(m_enabled, &QCheckBox::toggled, this, &AutoStunSettings::settingsChanged);
++    connect(m_strategy, &QComboBox::currentIndexChanged, this, &AutoStunSettings::settingsChanged);
++    for (auto *editor : {m_tcpServers, m_udpServers, m_tcpKeepaliveServers, m_udpKeepaliveServers})
++        connect(editor, &QPlainTextEdit::textChanged, this, &AutoStunSettings::settingsChanged);
++    for (auto *spin : {m_tcpKeepaliveInterval, m_udpKeepaliveInterval, m_refreshInterval})
++        connect(spin, &QSpinBox::valueChanged, this, &AutoStunSettings::settingsChanged);
++}
++
++void AutoStunSettings::updateStatus()
++{
++    const QJsonObject status = AutoStun::status();
++    QString text;
++    if (!status.value(u"supported").toBool())
++    {
++        text = tr("Requires patched libtorrent");
++    }
++    else if (!status.value(u"enabled").toBool())
++    {
++        text = tr("Off");
++    }
++    else
++    {
++        const QJsonObject listeners = status.value(u"listeners").toObject();
++        QStringList lines;
++        for (auto it = listeners.constBegin(); it != listeners.constEnd(); ++it)
++        {
++            const QJsonObject row = it.value().toObject();
++            lines.append(it.key());
++            for (const QString &protocol : {u"tcp"_s, u"udp"_s})
++            {
++                const QJsonObject channel = row.value(protocol).toObject();
++                const int externalPort = channel.value(u"external_port").toInt();
++                const QString endpoint = (externalPort > 0)
++                    ? (channel.value(u"external_ip").toString() + u':' + QString::number(externalPort))
++                    : u"—"_s;
++                lines.append(protocol.toUpper() + u"  "_s + formatState(channel.value(u"state").toString()) + u"  "_s + endpoint);
++            }
++            lines.append(u"HTTP  "_s + formatState(row.value(u"http").toObject().value(u"state").toString()));
++            lines.append(u"Tracker  "_s + formatPort(row.value(u"tracker_port").toInt())
++                + u"    DHT announce  "_s + formatPort(row.value(u"dht_port").toInt())
++                + u"    uTP  "_s + formatPort(row.value(u"utp_port").toInt()));
++        }
++        text = lines.isEmpty() ? tr("Waiting for an eligible IPv4 listener") : lines.join(u'\n');
++    }
++
++    if (m_status->toPlainText() != text)
++        m_status->setPlainText(text);
++}
++
++void AutoStunSettings::restoreDefaults()
++{
++    const QJsonObject defaults = AutoStun::defaults();
++    m_tcpServers->setPlainText(joinLines(defaults.value(u"tcp_servers").toArray()));
++    m_udpServers->setPlainText(joinLines(defaults.value(u"udp_servers").toArray()));
++    m_tcpKeepaliveServers->setPlainText(joinLines(defaults.value(u"tcp_keepalive_servers").toArray()));
++    m_udpKeepaliveServers->setPlainText(joinLines(defaults.value(u"udp_keepalive_servers").toArray()));
++}
++
++void AutoStunSettings::triggerRefresh()
++{
++    m_refresh->setEnabled(false);
++    m_cooldown->start(5000);
++    m_status->setPlainText(tr("Probing"));
++    BitTorrent::Session::instance()->refreshAutoStun();
++}
++
++bool AutoStunSettings::apply()
++{
++    if (!m_dirty)
++        return true;
++
++    const auto invalidServers = [this](QPlainTextEdit *editor)
++    {
++        m_tabs->setCurrentWidget(m_serversTab);
++        editor->setFocus();
++        QMessageBox::warning(this, tr("AutoSTUN"), tr("Enter 1 to 16 AutoSTUN servers per list using host:port."));
++        return false;
++    };
++
++    const QJsonArray tcpServers = parseLines(m_tcpServers);
++    if (!validateServerList(tcpServers))
++        return invalidServers(m_tcpServers);
++    const QJsonArray udpServers = parseLines(m_udpServers);
++    if (!validateServerList(udpServers))
++        return invalidServers(m_udpServers);
++    const QJsonArray tcpKeepaliveServers = parseLines(m_tcpKeepaliveServers);
++    if (!validateServerList(tcpKeepaliveServers))
++        return invalidServers(m_tcpKeepaliveServers);
++    const QJsonArray udpKeepaliveServers = parseLines(m_udpKeepaliveServers);
++    if (!validateServerList(udpKeepaliveServers))
++        return invalidServers(m_udpKeepaliveServers);
++
++    const QJsonObject cfg {
++        {u"enabled"_s, m_enabled->isChecked()},
++        {u"strategy"_s, m_strategy->currentData().toString()},
++        {u"tcp_servers"_s, tcpServers},
++        {u"udp_servers"_s, udpServers},
++        {u"tcp_keepalive_servers"_s, tcpKeepaliveServers},
++        {u"udp_keepalive_servers"_s, udpKeepaliveServers},
++        {u"tcp_keepalive_interval"_s, m_tcpKeepaliveInterval->value()},
++        {u"udp_keepalive_interval"_s, m_udpKeepaliveInterval->value()},
++        {u"refresh_interval"_s, m_refreshInterval->value()}
++    };
++
++    if (!AutoStun::validate(cfg))
++    {
++        QMessageBox::warning(this, tr("AutoSTUN"), tr("Invalid AutoSTUN settings."));
++        return false;
++    }
++
++    if (cfg != AutoStun::config())
++    {
++        AutoStun::save(cfg);
++        BitTorrent::Session::instance()->refreshAutoStun();
++    }
++
++    m_dirty = false;
++    updateStatus();
++    return true;
++}
+diff --git a/src/gui/autostunsettings.h b/src/gui/autostunsettings.h
+new file mode 100644
+index 0000000..d1f4d8c
+--- /dev/null
++++ b/src/gui/autostunsettings.h
+@@ -0,0 +1,72 @@
++/*
++ * Bittorrent Client using Qt and libtorrent.
++ * Copyright (C) 2026  qBittorrent-ShieldEdition Contributors
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
++ *
++ * In addition, as a special exception, the copyright holders give permission to
++ * link this program with the OpenSSL project's "OpenSSL" library (or with
++ * modified versions of it that use the same license as the "OpenSSL" library),
++ * and distribute the linked executables. You must obey the GNU General Public
++ * License in all respects for all of the code used other than "OpenSSL".  If you
++ * modify file(s), you may extend this exception to your version of the file(s),
++ * but you are not obligated to do so. If you do not wish to do so, delete this
++ * exception statement from your version.
++ */
++
++#pragma once
++
++#include <QWidget>
++
++class QCheckBox;
++class QComboBox;
++class QPlainTextEdit;
++class QPushButton;
++class QSpinBox;
++class QTabWidget;
++class QTimer;
++
++class AutoStunSettings final : public QWidget
++{
++    Q_OBJECT
++
++public:
++    explicit AutoStunSettings(QWidget *parent);
++    bool apply();
++
++signals:
++    void settingsChanged();
++
++private:
++    void updateStatus();
++    void restoreDefaults();
++    void triggerRefresh();
++
++    bool m_dirty = false;
++    QTabWidget *m_tabs = nullptr;
++    QWidget *m_serversTab = nullptr;
++    QCheckBox *m_enabled = nullptr;
++    QComboBox *m_strategy = nullptr;
++    QPlainTextEdit *m_status = nullptr;
++    QPushButton *m_refresh = nullptr;
++    QPlainTextEdit *m_tcpServers = nullptr;
++    QPlainTextEdit *m_udpServers = nullptr;
++    QPlainTextEdit *m_tcpKeepaliveServers = nullptr;
++    QPlainTextEdit *m_udpKeepaliveServers = nullptr;
++    QSpinBox *m_tcpKeepaliveInterval = nullptr;
++    QSpinBox *m_udpKeepaliveInterval = nullptr;
++    QSpinBox *m_refreshInterval = nullptr;
++    QTimer *m_cooldown = nullptr;
++};
+diff --git a/src/gui/optionsdialog.cpp b/src/gui/optionsdialog.cpp
+index 03beb06..0e8cb3e 100644
+--- a/src/gui/optionsdialog.cpp
++++ b/src/gui/optionsdialog.cpp
+@@ -73,6 +73,7 @@
+ #include "base/utils/sslkey.h"
+ #include "advancedsettings.h"
+ #include "shieldsettings.h"
++#include "autostunsettings.h"
+ #include "banlistoptionsdialog.h"
+ #include "interfaces/iguiapplication.h"
+ #include "ipsubnetwhitelistoptionsdialog.h"
+@@ -194,6 +195,11 @@ OptionsDialog::OptionsDialog(IGUIApplication *app, QWidget *parent)
+     m_ui->tabSelection->addItem(new QListWidgetItem(UIThemeManager::instance()->getIcon(u"security-high"_s)
+         , ShieldSettings::tr("Anti-Leech")));
+     connect(m_shieldSettings, &ShieldSettings::settingsChanged, this, &ThisType::enableApplyButton);
++    m_autoStunSettings = new AutoStunSettings(m_ui->tabOption);
++    m_ui->tabOption->addWidget(m_autoStunSettings);
++    m_ui->tabSelection->addItem(new QListWidgetItem(UIThemeManager::instance()->getIcon(u"network-connect"_s, u"network-wired"_s)
++        , AutoStunSettings::tr("AutoSTUN")));
++    connect(m_autoStunSettings, &AutoStunSettings::settingsChanged, this, &ThisType::enableApplyButton);
+     m_ui->tabSelection->item(TAB_ADVANCED)->setIcon(UIThemeManager::instance()->getIcon(u"preferences-advanced"_s, u"preferences-other"_s));
+ 
+     // set uniform size for all icons
+@@ -1862,6 +1868,11 @@ bool OptionsDialog::applySettings()
+         m_ui->tabSelection->setCurrentRow(m_ui->tabOption->indexOf(m_shieldSettings));
+         return false;
+     }
++    if (!m_autoStunSettings->apply())
++    {
++        m_ui->tabSelection->setCurrentRow(m_ui->tabOption->indexOf(m_autoStunSettings));
++        return false;
++    }
+     saveOptions();
+     return true;
+ }
+diff --git a/src/gui/optionsdialog.h b/src/gui/optionsdialog.h
+index 8a84f21..ffad93a 100644
+--- a/src/gui/optionsdialog.h
++++ b/src/gui/optionsdialog.h
+@@ -40,6 +40,7 @@ class QListWidgetItem;
+ 
+ class AdvancedSettings;
+ class ShieldSettings;
++class AutoStunSettings;
+ 
+ // actions on double-click on torrents
+ enum DoubleClickAction
+@@ -210,6 +211,7 @@ private:
+     QPushButton *m_applyButton = nullptr;
+ 
+     ShieldSettings *m_shieldSettings = nullptr;
++    AutoStunSettings *m_autoStunSettings = nullptr;
+     AdvancedSettings *m_advancedSettings = nullptr;
+ 
+     bool m_refreshingIpFilter = false;
+diff --git a/src/lang/qbittorrent_zh_CN.ts b/src/lang/qbittorrent_zh_CN.ts
+index d2fe8fa..2fcebff 100644
+--- a/src/lang/qbittorrent_zh_CN.ts
++++ b/src/lang/qbittorrent_zh_CN.ts
+@@ -1,6 +1,129 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <!DOCTYPE TS>
+ <TS version="2.1" language="zh">
++<context>
++    <name>AutoStunSettings</name>
++    <message>
++        <source>AutoSTUN</source>
++        <translation>AutoSTUN</translation>
++    </message>
++    <message>
++        <source>Enable IPv4 NAT traversal</source>
++        <translation>启用 IPv4 NAT 打洞</translation>
++    </message>
++    <message>
++        <source>Probes contact the servers below directly. Proxy and anonymous modes suspend probing. I2P is excluded.</source>
++        <translation>探测会直接访问下方服务器。代理和匿名模式下暂停探测，I2P 不参与打洞。</translation>
++    </message>
++    <message>
++        <source>Status</source>
++        <translation>状态</translation>
++    </message>
++    <message>
++        <source>Announce preference</source>
++        <translation>宣告优先级</translation>
++    </message>
++    <message>
++        <source>Automatic — Tracker prefers TCP, DHT prefers uTP</source>
++        <translation>自动 — Tracker 优先 TCP，DHT 优先 uTP</translation>
++    </message>
++    <message>
++        <source>Mapping status</source>
++        <translation>映射状态</translation>
++    </message>
++    <message>
++        <source>A mapping does not confirm inbound connectivity. Different TCP and UDP ports can limit peer connectivity.</source>
++        <translation>发现映射不代表已验证入站。TCP 和 UDP 端口不同时，部分 Peer 可能无法连接。</translation>
++    </message>
++    <message>
++        <source>Probe saved servers now</source>
++        <translation>立即探测已保存的服务器</translation>
++    </message>
++    <message>
++        <source>Servers</source>
++        <translation>服务器</translation>
++    </message>
++    <message>
++        <source>Servers — one host:port per line</source>
++        <translation>服务器 — 每行一个 主机名:端口</translation>
++    </message>
++    <message>
++        <source>TCP keepalive — HTTP/1.1 HEAD</source>
++        <translation>TCP 保活 — HTTP/1.1 HEAD</translation>
++    </message>
++    <message>
++        <source>UDP keepalive — STUN Binding</source>
++        <translation>UDP 保活 — STUN Binding</translation>
++    </message>
++    <message>
++        <source>Restore default servers</source>
++        <translation>恢复默认服务器</translation>
++    </message>
++    <message>
++        <source>Intervals</source>
++        <translation>间隔</translation>
++    </message>
++    <message>
++        <source>Intervals in seconds</source>
++        <translation>间隔（秒）</translation>
++    </message>
++    <message>
++        <source>TCP keepalive</source>
++        <translation>TCP 保活</translation>
++    </message>
++    <message>
++        <source>UDP keepalive</source>
++        <translation>UDP 保活</translation>
++    </message>
++    <message>
++        <source>STUN refresh</source>
++        <translation>STUN 重新探测</translation>
++    </message>
++    <message>
++        <source>Mapped</source>
++        <translation>映射有效</translation>
++    </message>
++    <message>
++        <source>Probing</source>
++        <translation>正在探测</translation>
++    </message>
++    <message>
++        <source>Off</source>
++        <translation>已关闭</translation>
++    </message>
++    <message>
++        <source>Unstable</source>
++        <translation>映射不稳定</translation>
++    </message>
++    <message>
++        <source>Retrying</source>
++        <translation>等待重试</translation>
++    </message>
++    <message>
++        <source>Alive</source>
++        <translation>保活成功</translation>
++    </message>
++    <message>
++        <source>Expired</source>
++        <translation>已过期</translation>
++    </message>
++    <message>
++        <source>Requires patched libtorrent</source>
++        <translation>需要带 AutoSTUN 补丁的 libtorrent</translation>
++    </message>
++    <message>
++        <source>Waiting for an eligible IPv4 listener</source>
++        <translation>等待可用的 IPv4 监听接口</translation>
++    </message>
++    <message>
++        <source>Enter 1 to 16 AutoSTUN servers per list using host:port.</source>
++        <translation>请为每个 AutoSTUN 列表填写 1 至 16 个服务器，格式为 主机名:端口。</translation>
++    </message>
++    <message>
++        <source>Invalid AutoSTUN settings.</source>
++        <translation>AutoSTUN 设置无效。</translation>
++    </message>
++</context>
+ <context>
+     <name>ShieldSettings</name>
+     <message>

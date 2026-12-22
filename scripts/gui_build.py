@@ -90,6 +90,8 @@ def build(version, series, arch):
 		checkout("arvidn/libtorrent", "libtorrent", lt["commit"])
 		if series == "2.0":
 			run("git", "-C", "libtorrent", "submodule", "update", "--init", "deps/try_signal")
+		for patch in sorted((ROOT / "patches/libtorrent" / lt["version"]).glob("*.patch")):
+			run("git", "-C", "libtorrent", "apply", str(patch))
 		configure("libtorrent", "lt-build", *flags, "-DBUILD_SHARED_LIBS=OFF",
 			"-DCMAKE_CXX_STANDARD=20", "-Ddeprecated-functions=OFF", "-Dstatic_runtime=OFF",
 			f"-DCMAKE_INSTALL_PREFIX={prefix.as_posix()}")
