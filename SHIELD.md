@@ -44,7 +44,7 @@ git commit -m "Update Shield patches"
 
 ## 本地静态构建
 
-需要 Linux、Docker 兼容运行时及网络。首次构建会下载交叉工具链和依赖。
+需要 Linux、Docker 兼容运行时及网络。首次构建会下载交叉工具链和依赖。跨架构构建需要在 Docker 宿主机上使用 QEMU 和 binfmt_misc 执行目标架构的 Qt 工具。请先安装发行版的 qemu-user-static 和 binfmt-support 或等效组件，确认 /proc/sys/fs/binfmt_misc 下对应的 qemu-* 项已启用且 flags 包含 F。脚本只读检查注册状态，x86_64 宿主构建 x86 时假定内核支持 32 位程序。
 
 ```bash
 bash scripts/build-static.bash --version 5.3.1 --arch x86_64 --libtorrent 2.0
@@ -140,7 +140,7 @@ NAS 服务脚本的本机环境模拟、静态探针封装测试与真实 NAS �
 
 ## AutoSTUN
 
-在 WebUI 设置的 AutoSTUN 选项卡中启用。默认关闭，适用于允许外部新连接的 IPv4 NAT。开启后会直接访问配置的服务器，服务器能看到出口地址。代理和匿名模式下暂停，I2P 和 IPv6 不使用这些映射。映射成功只表示取得了外部端点，公网入站还取决于 NAT 过滤和防火墙。
+在原生桌面版 **工具 → 选项 → AutoSTUN** 或 WebUI 设置的 AutoSTUN 选项卡中启用。默认关闭，适用于允许外部新连接的 IPv4 NAT。开启后会直接访问配置的服务器，服务器能看到出口地址。代理和匿名模式下暂停，I2P 和 IPv6 不使用这些映射。映射成功只表示取得了外部端点，公网入站还取决于 NAT 过滤和防火墙。
 
 TCP、UDP 分开探测。BT TCP 使用监听端口主动连接 TCP STUN，HTTP 保活默认向 `qq.com:80` 发送 `HEAD /` 并请求连接复用，不跟随跳转。服务端可能关闭连接，下次保活会重连。uTP 和 DHT 共用实际 UDP Socket，UDP 保活服务器需响应 STUN Binding。
 

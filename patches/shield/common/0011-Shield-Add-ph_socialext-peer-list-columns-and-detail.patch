@@ -437,36 +437,13 @@ index 0000000..a807a23
 +    })();
 +</script>
 diff --git a/src/webui/www/translations/webui_zh_CN.ts b/src/webui/www/translations/webui_zh_CN.ts
-index 70be412..77d024c 100644
+index 70be412..c2dd28e 100644
 --- a/src/webui/www/translations/webui_zh_CN.ts
 +++ b/src/webui/www/translations/webui_zh_CN.ts
-@@ -2763,6 +2763,22 @@ Use ';' to split multiple entries. Can use wildcard '*'.</source>
-         <source>Contribution</source>
-         <translation>贡献</translation>
-     </message>
-+    <message>
-+        <source>Email</source>
-+        <translation>邮箱</translation>
-+    </message>
-+    <message>
-+        <source>Social Name</source>
-+        <translation>社交名称</translation>
-+    </message>
-+    <message>
-+        <source>Extensions</source>
-+        <translation>扩展信息</translation>
-+    </message>
-+    <message>
-+        <source>View extension details (%1)</source>
-+        <translation>查看扩展信息详情 (%1)</translation>
-+    </message>
- </context>
- <context>
-     <name>PropListDelegate</name>
-@@ -5925,4 +5941,35 @@ Supports the formats: S01E01, 1x1, 2017.12.31 and 31.12.2017 (Date formats also
-         <translation>不适用于文件夹</translation>
-     </message>
- </context>
+@@ -1,6 +1,37 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <!DOCTYPE TS>
+ <TS version="2.1" language="zh">
 +<context>
 +    <name>SocialExtDetailsDialog</name>
 +    <message>
@@ -498,8 +475,32 @@ index 70be412..77d024c 100644
 +        <translation>关闭</translation>
 +    </message>
 +</context>
- </TS>
-\ No newline at end of file
+ <context>
+     <name>AboutDlg</name>
+     <message>
+@@ -2683,6 +2714,22 @@ Use ';' to split multiple entries. Can use wildcard '*'.</source>
+         <source>Port</source>
+         <translation>端口</translation>
+     </message>
++    <message>
++        <source>Email</source>
++        <translation>邮箱</translation>
++    </message>
++    <message>
++        <source>Social Name</source>
++        <translation>社交名称</translation>
++    </message>
++    <message>
++        <source>Extensions</source>
++        <translation>扩展信息</translation>
++    </message>
++    <message>
++        <source>View extension details (%1)</source>
++        <translation>查看扩展信息详情 (%1)</translation>
++    </message>
+     <message>
+         <source>Flags</source>
+         <translation>标志</translation>
 diff --git a/src/webui/www/webui.qrc b/src/webui/www/webui.qrc
 index c8459a1..c1c2001 100644
 --- a/src/webui/www/webui.qrc

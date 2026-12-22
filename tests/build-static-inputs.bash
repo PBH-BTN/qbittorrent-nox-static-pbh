@@ -29,9 +29,13 @@ cat > "${fixture}/bin/docker" << 'EOF'
 #!/bin/bash
 set -u
 fail() { printf 'FAKE DOCKER FAIL: %s\n' "$*" >&2; exit 1; }
+if [[ $1 == info ]]; then
+	printf '%s\n' "$SHIELD_TEST_HOST"
+	exit 0
+fi
 fixture="$SHIELD_INPUT_FIXTURE"
 project="${fixture}/project"
-declare -A mounts=()
+declare -A mounts=() readonly_mounts=()
 readonly_count=0
 cpuset=""
 printf '%q ' "$@" > "${fixture}/docker-args.log"
@@ -44,6 +48,7 @@ while (($#)); do
 			target="${spec#*:}"
 			mounts["${target%%:*}"]="$source_path"
 			if [[ $target == *:ro ]]; then
+				readonly_mounts["${target%%:*}"]="$source_path"
 				((readonly_count += 1))
 			fi
 			shift 2
@@ -54,12 +59,17 @@ while (($#)); do
 done
 [[ $cpuset == 2,4 ]] || fail "CPUSET not forwarded"
 [[ ${mounts[/workspace]:-} == "$project" ]] || fail "workspace mount changed"
-[[ $readonly_count -eq 3 ]] || fail "expected exactly three read-only binds"
+if [[ $SHIELD_TEST_HOST == x86_64 ]]; then
+	[[ $readonly_count -eq 3 && -z ${mounts[/run/shield-binfmt]:-} ]] || fail "unexpected native binfmt mount"
+	exit 0
+fi
+[[ $readonly_count -eq 4 ]] || fail "expected exactly four read-only binds"
+[[ ${readonly_mounts[/run/shield-binfmt]:-} == /proc/sys/fs/binfmt_misc ]] || fail "missing read-only binfmt mount"
 snapshot=""
 for target in /workspace/qbt-nox-static.bash /workspace/scripts/build-static.bash /workspace/patches; do
 	path="${mounts["$target"]:-}"
 	[[ $path == "${project}/.work/build-input/"* ]] || fail "not a frozen input: ${target}"
-	[[ $(cat "${fixture}/docker-args.log") == *"${path}:${target}:ro"* ]] || fail "not read-only: ${target}"
+	[[ ${readonly_mounts["$target"]:-} == "$path" ]] || fail "not read-only: ${target}"
 	[[ -n $snapshot ]] || snapshot="${path%/*}"
 	[[ ${path%/*} == "$snapshot" ]] || fail "different snapshots"
 done
@@ -76,7 +86,10 @@ cmp -s -- "${mounts[/workspace/scripts/build-static.bash]}" "${fixture}/expected
 printf 'PASS: three immutable input binds, original contents and CPUSET forwarding\n'
 EOF
 chmod +x "${fixture}/bin/docker" || exit 1
-PATH="${fixture}/bin:${PATH}" SHIELD_CPUSET=2,4 bash "${project}/scripts/build-static.bash" \
+export PATH="${fixture}/bin:${PATH}" SHIELD_CPUSET=2,4
+SHIELD_TEST_HOST=x86_64 bash "${project}/scripts/build-static.bash" \
+	--version "$version" --arch x86_64 --libtorrent 2.0 || fail "native build"
+SHIELD_TEST_HOST=aarch64 bash "${project}/scripts/build-static.bash" \
 	--version "$version" --arch "$arch" --libtorrent 2.0
 code=$?
 [[ $code -eq 0 ]] || fail "wrapper/fake docker exit ${code}"

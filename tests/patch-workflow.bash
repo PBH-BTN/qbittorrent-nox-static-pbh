@@ -112,6 +112,12 @@ reject shield init 5.3.1
 reject shield rebuild 5.3.1 --target ../../escape
 reject rebuild_from_source "${visible}/src/nested" --target ../../escape
 reject rebuild_from_source "$visible" 5.3.0
+run git -C "$wt" config format.coverLetter true
+run git -C "$wt" config format.suffix .diff
+run git -C "$wt" config diff.noprefix true
+run git -C "$wt" commit --allow-empty -qm empty
+reject shield rebuild 5.3.1
+run git -C "$wt" reset --soft HEAD^
 run rebuild_from_source "$visible"
 run rebuild_from_source "${visible}/src/nested"
 [[ $(find "${project}/patches/shield/common" -name '*.patch' | wc -l) -eq 3 ]] || fail "multi-file export"
@@ -126,6 +132,7 @@ run git -C "$upstream" commit -qam second-feature
 run git -C "$upstream" format-patch -1 --stdout --no-signature > "${project}/patches/shield/common/0002-second-feature.patch"
 run git -C "$upstream" checkout -q -
 reject shield apply 5.3.1
+reject shield checkout 5.3.1
 [[ -n $(git -C "$wt" ls-files -u) ]] || fail "middle patch did not conflict"
 [[ $(git -C "$wt" log -1 --format=%s) == first-feature && ! -e "${wt}/untracked.txt" ]] || fail "am did not stop before tail"
 reject rebuild_from_source "${visible}/src/nested"
@@ -201,7 +208,12 @@ for build in qbt-nox-static.bash qbittorrent-nox-static.sh; do
 	declare -A app_version=([qbittorrent]=5.3.1)
 	# shellcheck disable=SC2034
 	unicode_green_circle='' color_cyan_light='' color_end='' unicode_red_circle=''
-	run _apply_shield_patches
+	cache_dir="${fixture}/untouched-cache-${build}"
+	run cp -a "$source_dir" "$cache_dir"
+	qbt_dl_folder_path="$cache_dir"
+	run _apply_shield_patches "$source_dir"
+	[[ ! -f "$cache_dir/untracked.txt" ]] || fail "cached sources modified"
+	qbt_dl_folder_path="$source_dir"
 	[[ $(cat "${source_dir}/untracked.txt") == untracked ]] || fail "non-git build apply"
 	[[ $(cat "${source_dir}/feature.txt") == second && $(cat "${source_dir}/extra.txt") == one ]] || fail "non-git patch contents"
 	[[ ! -e "${source_dir}/middle.txt" ]] || fail "obsolete cached patch applied"
@@ -223,6 +235,32 @@ for build in qbt-nox-static.bash qbittorrent-nox-static.sh; do
 	qbt_patches_url="fixture/must-not-fetch"
 	reject _apply_shield_patches
 	reject _has_shield_patches
+	reject _prepare_shield_patches
+	script_parent_path="$fixture/no-local"
+	_git_git() {
+		if [[ $1 == clone ]]; then
+			[[ $5 != */failed ]] || return 1
+			git clone -q "$fixture/remote" "$6"
+		else
+			git "$@"
+		fi
+	}
+	run git init -q "$fixture/remote"
+	run mkdir -p "$fixture/remote/patches/shield/common"
+	run cp "$fixture/middle.patch" "$fixture/remote/patches/shield/common/test.patch"
+	run git -C "$fixture/remote" add .
+	run git -C "$fixture/remote" -c user.name=Fixture -c user.email=fixture@localhost commit --allow-empty -qm remote
+	qbt_patches_url="fixture/ok fixture/failed"
+	reject _prepare_shield_patches
+	reject _has_shield_patches
+	qbt_patches_url="fixture/ok"
+	run _prepare_shield_patches
+	run _has_shield_patches
+	app_version[qbittorrent]=5.3.0
+	reject _has_shield_patches
+	run _prepare_shield_patches
+	# shellcheck disable=SC2034
+	app_version[qbittorrent]=5.3.1
 	script_parent_path="$project"
 	# shellcheck disable=SC2034
 	qbt_patches_url=""
@@ -241,15 +279,20 @@ qbt_install_dir="${fixture}/empty"
 script_parent_path="${fixture}/empty"
 reject _apply_shield_patches
 reject _has_shield_patches
-printf '#!/bin/bash\nexit 23\n' > "${project}/fake-build.bash"
+export DRIVER_MARKER="$fixture/driver-started"
+# shellcheck disable=SC2016 # Expanded by the fake driver.
+printf '#!/bin/bash\n: > "$DRIVER_MARKER"\nexit 23\n' > "${project}/fake-build.bash"
 run chmod +x "${project}/fake-build.bash"
 shield build --script fake-build.bash
 code=$?
 [[ $code -eq 23 ]] || fail "build exit status ${code}, expected 23"
+[[ -f $DRIVER_MARKER ]] || fail "missing build marker"
+run rm "$DRIVER_MARKER"
 # A selected empty version override must not silently fall back to common.
 run mkdir -p "${project}/patches/shield/5.3.1"
 : > "${project}/patches/shield/5.3.1/0001-first-feature.patch"
 reject shield check-patches
 reject shield build --script fake-build.bash
 reject bash "${fixture}/empty/shield.bash" build --script "${project}/fake-build.bash"
+[[ ! -f $DRIVER_MARKER ]] || fail "invalid series reached driver"
 printf 'PASS: checkout/alias workflow, both build helpers, dirty/commit/am protection and failure propagation\n'

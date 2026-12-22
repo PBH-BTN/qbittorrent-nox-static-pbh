@@ -2,12 +2,24 @@
 
 本文件作为跨会话的持久化上下文记录，供代理快速对齐当前进度、已定决策与关键约束。
 
+## PR #1 第三轮评审
+
+- 在共享补丁 0009 中将 WebUI 反吸血标签移至高级之后。5.3.0、5.3.1 均通过 15 个补丁重放，模拟点击 9 个标签均切换至对应面板。
+- Debian 冒烟安装预装 ca-certificates。模块测试使用本机架构，构建入口仅在需要模拟时只读挂载 binfmt_misc。模拟原生和跨架构 Docker 挂载通过。
+
+## PR #1 第二轮评审
+
+- 远程 Shield 系列用 Git 浅克隆暂存，按版本和仓库列表验证完成标记。脚本自带系列仍优先。导出固定 .patch 后缀和 a/、b/ 前缀。
+- 共享补丁 0015 将订阅缓存读写统一限制为 256 MiB，超限保留旧缓存并记录警告。5.3.0、5.3.1 均通过 15 项补丁重放。未重新编译或实测超限缓存。
+- 隔离测试通过补丁工作流、静态输入与模块、DEB/SPK 和 NAS 生命周期、诊断写入失败清理。Windows 卸载验收仅检查脚本语法。匿名模式切换前已生成的扩展握手仍可能由 libtorrent 稍后入队，插件不能控制回调返回后的编码与发送。
+
 ## 项目状态
 - **当前分支**：`qBittorrent-ShieldEdition`（基于 `[OWNER]/qbittorrent-nox-static`）。
 - **支持目标**：`shield-versions`（`5.3.1`、`5.3.0`）、libtorrent `1.2`（`v1.2.20`）与 `2.0`（`v2.0.16`）、`shield-architectures` 所列 14 种架构。
 - **当前里程碑**：后端反吸血、WebUI 反吸血选项卡（补丁 `0009`）、`ph_socialext` 后端与 WebUI 扩展（补丁 `0010`–`0011`）、现场补丁工作流、四格式打包（`deb`/`spk`/`fpk`/`docker`）、本地/CI 共享入口及 `x86_64` 8 补丁静态交付物均已完成并验证。
 
 ## 关键技术决策
+- **桌面版打包**：`gui_build.yml` 调度 Windows x86_64、Linux 与 macOS 双架构工作流。使用 `shield.bash init` 在独立目录生成源码包，按 `gui_dependencies.json` 锁定上游提交。配置与原生 Qt 功能边界见 `gui_build.md` 和 `NOTE.md`。GUI 启动测试必须配置临时 WebUI 密码，单独设置本机免认证不足以启动服务。
 - **需求与规范目录**：需求目标、协议规范统一归档在 `specs/`（`specs/goal.md`、`specs/private-protocol.md`），避免与上游 `docs/` Astro 站点混淆。
 - **现场补丁工作流**：`./shield.bash checkout [版本]` 将完整源码工作区 `.work/qbittorrent-<版本>` 暴露为根目录同名链接，复用已有开发现场。源码中正常提交后用 `git rebuild-patches` 导出，根仓库只提交补丁（`patches/shield/common/` 下 14 个），详见 `SHIELD.md`。别名配置在项目的上游镜像，不改全局 Git 配置。两个上游驱动脚本除 `qbt_legacy_mode` 默认值（`no` vs `yes`）外保持一致。
 - **插件化边界**：Peer 过滤、BEP-10 原始 `v` 捕获、私有种子 `(PTMode)` 后缀、未知 Peer 拒绝与 Shadow Ban 均通过内置 `lt::torrent_plugin` / `lt::peer_plugin`（`NativeTorrentExtension`）实现，不修改 libtorrent 源码，不新建动态插件框架。
@@ -16,24 +28,34 @@
 - **构建与打包一致性**：`scripts/build-static.bash` 与 `packaging/package-{deb,spk,fpk,docker,all}.bash` 供本地手动与 `.github/workflows/shield-build.yml` 共用（`scripts/ci-matrix.py` 生成 56 组构建矩阵并按平台支持矩阵分发格式）。FPK 固定使用官方 `fnpack` `1.3.4`（已核验 SHA-256），默认生成未签名本地调试包，正式签名需配合 `--fpk-sign`。
 - **当前交付边界**：WebUI 反吸血选项卡（`0009`）与 `ph_socialext` 后端/WebUI（`0010`–`0011`）已完成并通过 Code Review 与双 LT 调试构建实测；`dist/` 中的 x86_64 静态交付物仍为 8 补丁基线，待按需重编静态产物并提交根仓库。
 
-## AutoSTUN 增量
+## AutoSTUN 与原生 GUI 增量
 
-- `specs/autostun.md` 记录设计。新增共享补丁 `0012`（STUN、HTTP 保活、映射策略）、`0013`（配置和状态 API）、`0014`（WebUI 和简体中文）。原有 11 个补丁不变。
-- LT 的改动独立于反吸血插件。`patches/libtorrent/{1.2.20,2.0.16}/autostun.patch` 为每个 IPv4 监听接口提供网络线程回调和宣告选择。必须配套构建库与头文件。TCP 保活默认使用 `qq.com:80`，服务端关闭后下次重连。UDP STUN 与 uTP、DHT 共用 Socket。
-- 两版 qBittorrent 均通过 14 补丁重放，双 LT 补丁通过应用检查。四种组合完成 Linux x86_64 动态构建。`tests/runtime-autostun.py` 验证 TCP 入站、uTP 转发下载、私有 Tracker、BEP 10 握手、DHT 报文、匿名模式、撤销与恢复。WebUI 通过浏览器保存回读。上游仅在 LT2 启用 SAM 配置，该路径通过模拟 SAM 的 I2P Tracker 隔离检查。
-- 尚未验证真实运营商 NAT1 入站、公网 I2P 网络和多架构静态打包。下文记录之前的独立基线。
+- `specs/autostun.md` 记录设计。基于 `master` 合并后的 15 个补丁重放并扩展为 19 个共享补丁：`0016`（STUN、HTTP 保活、映射策略）、`0017`（配置和状态 API）、`0018`（WebUI 和简体中文，选项卡位于反吸血之后）、`0019`（原生 Qt 设置页 `AutoStunSettings` 与简体中文翻译）。
+- LT 的改动独立于反吸血插件。`patches/libtorrent/{1.2.20,2.0.16}/autostun.patch` 为每个 IPv4 监听接口提供网络线程回调和宣告选择。`scripts/gui_build.py` 会在编译 libtorrent 前自动应用对应版本的 `patches/libtorrent/<版本>/*.patch`。
+- `5.3.1` 与 `5.3.0` 均通过全部 19 个补丁重放检查（`shield.bash check-patches`）；`1.2.20` 与 `2.0.16` 锁定提交均通过 `autostun.patch` 应用检查。受限于当前本地沙箱仅提供 Qt 6.4.2，尚未在 Qt 6.8+ 环境实际编译运行 19 补丁原生桌面版与实机界面交互，待 CI / 原生桌面构建验收后再合并 PR #2。
+
+## 桌面版与 PR #1
+- 共享补丁 `0011` 的中文翻译已改用两个版本共有的上下文。两版干净源码均可直接应用 14 个补丁，不再依赖预先检出另一版本。补丁 `0012` 统一显示名称，保留配置目录、程序文件名和 WebAPI 版本格式。`0013` 按订阅来源保留缓存并同步匿名模式与扩展发送，`0014` 在 Qt 选项和用户列表复用 Session 和 PeerInfo。
+- Debian 13 容器内的 5.3.1 LT2 调试版已通过 46 项本地握手及 API 断言。虚拟显示器实测简体中文设置页、规则保存与 WebAPI 回读，测试 Peer 的邮箱、社交名称和未知扩展均能在用户列表及双击详情中查看。
+- 14 补丁版 5.3.1 的 Windows x86_64、Linux 和 macOS 双架构已完成双 LT 原生构建，10 个组合、16 个文件和 SHA-256 清单均通过。5.3.0 已验证补丁重放，尚未重跑新版安装包矩阵。
+- CodeRabbit 修复覆盖静态驱动源码路径及远程补丁准备、补丁导出与回滚、NAS 生命周期、Docker 标签、Windows 卸载与 GUI 退出码。含空格路径的补丁工作流和静态输入、双 LT 模块、NAS 打包探针回归通过。
+
+## GUI 验证基线（11 个补丁）
+- GitHub Actions 按平台分三次跑完 5.3.0、5.3.1 与 LT 1.2、2.0 的 20 个组合。Windows x86_64 的 EXE 和 ZIP 共 8 个文件，Linux 双架构的 DEB 和 AppImage 共 16 个文件，macOS 双架构的 DMG 共 8 个文件。三份 SHA-256 清单均通过验证。
+- 从包内启动客户端，通过回环 WebUI 读写 `shield_ignore_private_torrents`。Windows 执行了静默安装和卸载，Linux 运行解包后的程序，macOS 挂载镜像后启动。未验证真实桌面交互、Windows 正式签名或 Apple 公证。
+- 原生界面与品牌变更前的验证基线见上。Debian 13 必须显式安装 `qt6-svg-plugins`。Windows 便携目录含说明文件，防止 ZIP 工具忽略空目录。
 
 ## 已验证基线（x86_64，8 补丁静态 + 11 补丁调试构建）
 - **补丁与脚本回归**：全部 11 个补丁在 `5.3.1` 与 `5.3.0` 上均干净应用（`bash shield.bash check-patches`）；`tests/patch-workflow.bash`、`tests/build-static-inputs.bash`、`tests/build-static-modules.bash`、`tests/test-ci-matrix.py`、`shellcheck -x` 与 `shield-build.yml` 的 `actionlint` 均通过（继承的上游旧工作流保留 62 条原有基线诊断）。
 - **源码开发往返**：在隔离的真实 `5.3.1` 源码上，原 11 个补丁重新导出逐字节一致；新增临时提交后导出的 12 个补丁在两个目标版本均可应用，`5.3.1` 重放前后 Git 树相同。回归覆盖链接根目录和子目录导出、重入保留现场、中间补丁冲突后 `git am --continue` 续接剩余提交。
 - **WebUI 反吸血与 `ph_socialext`（11 补丁双 LT 调试构建）**：
-  - LT2（`2.0.11`，`.work/build-webui-verify`）与 LT1（`1.2.19`）均完成增量构建链接；8 个受影响后端实现文件通过 LT2 `TORRENT_NO_DEPRECATE` ABI3 语法编译检查（ABI3 尚未静态链接运行 11 补丁）。
-  - 双 LT 均通过 `ph_socialext` 全套 HTTP/BEP-10 集成及 Code Review 修复回归（包括 2000 次交替 ID 握手队列限额、256 KiB HTTP/256 provider 上限、`anonymousMode -> eligible` 同连接协商、磁链 `reloadTorrent` 后交换与 `ext_se_socialext_info` 回读）；`tests/runtime-antileech.py` 43/43 断言及 WebUI `en`/`zh_CN` HTTP 渲染（含 `0009`–`0011`）与 Node Mock DOM 单元测试通过。
+    - LT2（`2.0.11`，`.work/build-webui-verify`）与 LT1（`1.2.19`）均完成增量构建链接；8 个受影响后端实现文件通过 LT2 `TORRENT_NO_DEPRECATE` ABI3 语法编译检查（ABI3 尚未静态链接运行 11 补丁）。
+    - 双 LT 均通过 `ph_socialext` 全套 HTTP/BEP-10 集成及 Code Review 修复回归（包括 2000 次交替 ID 握手队列限额、256 KiB HTTP/256 provider 上限、`anonymousMode -> eligible` 同连接协商、磁链 `reloadTorrent` 后交换与 `ext_se_socialext_info` 回读）；`tests/runtime-antileech.py` 43/43 断言及 WebUI `en`/`zh_CN` HTTP 渲染（含 `0009`–`0011`）与 Node Mock DOM 单元测试通过。
 - **开发构建**：`5.3.1` 与 `5.3.0` 均已通过动态开发构建链接 LT2（`2.0.11`）与独立 prefix 的 LT1（`1.2.19`）。
 - **静态发布产物（`dist/5.3.1/lt{1.2,2.0}/x86_64/`）**：
-  - **LT1（`1.2.20.0`，static PIE）**：包含静态二进制及 `.deb`/`.spk`/`.fpk`/`.docker.tar`；通过 43/43 运行时握手/API 断言（`.work/runtime-test/static8-lt1/report.md`）及四格式封装与容器生命周期验证（`.work/verification/static8-packages/lt1/report.md`）。
-  - **LT2（`2.0.16.0`，ABI3，static PIE）**：包含静态二进制及 `.deb`/`.spk`/`.fpk`/`.docker.tar`；通过 43/43 运行时握手/API 断言及 ABI3 检查（`.work/runtime-test/static8-lt2/report.md`）及四格式封装与容器生命周期验证（`.work/verification/static8-packages/lt2/report.md`）。
-  - **校验和**：`dist/SHA256SUMS` 10/10 校验通过（`sha256sum -c`）。
+    - **LT1（`1.2.20.0`，static PIE）**：包含静态二进制及 `.deb`/`.spk`/`.fpk`/`.docker.tar`；通过 43/43 运行时握手/API 断言（`.work/runtime-test/static8-lt1/report.md`）及四格式封装与容器生命周期验证（`.work/verification/static8-packages/lt1/report.md`）。
+    - **LT2（`2.0.16.0`，ABI3，static PIE）**：包含静态二进制及 `.deb`/`.spk`/`.fpk`/`.docker.tar`；通过 43/43 运行时握手/API 断言及 ABI3 检查（`.work/runtime-test/static8-lt2/report.md`）及四格式封装与容器生命周期验证（`.work/verification/static8-packages/lt2/report.md`）。
+    - **校验和**：`dist/SHA256SUMS` 10/10 校验通过（`sha256sum -c`）。
 - **未覆盖边界**：其余 13 个目标架构尚未实编；真实 DSM/fnOS 实机与可信签名安装、真实 systemd 服务启动、30 秒缺 `v` 宽限期到期、Shadow 本地下载方向 `write_request`，以及暂停中的 WebUI 均未覆盖。
 
 ## 已知陷阱与约束

@@ -214,34 +214,34 @@ index 87e7c93..b727fbd 100644
              settings["shield_ignore_private_torrents"] = document.getElementById("shieldIgnorePrivateTorrents").checked;
              settings["shield_ban_unknown_peers"] = document.getElementById("shieldBanUnknownPeers").checked;
 diff --git a/src/webui/www/private/views/preferencesToolbar.html b/src/webui/www/private/views/preferencesToolbar.html
-index 5b8e7b1..0074b04 100644
+index 3981454..436c6d2 100644
 --- a/src/webui/www/private/views/preferencesToolbar.html
 +++ b/src/webui/www/private/views/preferencesToolbar.html
-@@ -16,6 +16,9 @@
-         <li id="PrefBittorrentLink">
-             <a><img alt="QBT_TR(BitTorrent)QBT_TR[CONTEXT=OptionsDialog]" src="images/preferences-bittorrent.svg" width="16" height="16">QBT_TR(BitTorrent)QBT_TR[CONTEXT=OptionsDialog]</a>
+@@ -28,6 +28,9 @@
+         <li id="PrefAntiLeechLink">
+             <a><img alt="QBT_TR(Anti-Leech)QBT_TR[CONTEXT=OptionsDialog]" src="images/preferences-antileech.svg" width="16" height="16">QBT_TR(Anti-Leech)QBT_TR[CONTEXT=OptionsDialog]</a>
          </li>
 +        <li id="PrefAutoStunLink">
 +            <a><img alt="" src="images/network-connect.svg" width="16" height="16">AutoSTUN</a>
 +        </li>
-         <li id="PrefAntiLeechLink">
-             <a><img alt="QBT_TR(Anti-Leech)QBT_TR[CONTEXT=OptionsDialog]" src="images/preferences-antileech.svg" width="16" height="16">QBT_TR(Anti-Leech)QBT_TR[CONTEXT=OptionsDialog]</a>
-         </li>
-@@ -58,6 +61,9 @@
-         document.getElementById("PrefBittorrentLink").addEventListener("click", (e) => {
-             showTab(document.getElementById("BittorrentTab"));
+     </menu>
+     <div class="clear"></div>
+ </div>
+@@ -61,6 +64,9 @@
+         document.getElementById("PrefAntiLeechLink").addEventListener("click", (e) => {
+             showTab(document.getElementById("AntiLeechTab"));
          });
 +        document.getElementById("PrefAutoStunLink").addEventListener("click", () => {
 +            showTab(document.getElementById("AutoStunTab"));
 +        });
-         document.getElementById("PrefAntiLeechLink").addEventListener("click", (e) => {
-             showTab(document.getElementById("AntiLeechTab"));
+         document.getElementById("PrefRSSLink").addEventListener("click", (e) => {
+             showTab(document.getElementById("RSSTab"));
          });
 diff --git a/src/webui/www/translations/webui_zh_CN.ts b/src/webui/www/translations/webui_zh_CN.ts
-index 77d024c..6176738 100644
+index c2dd28e..3653421 100644
 --- a/src/webui/www/translations/webui_zh_CN.ts
 +++ b/src/webui/www/translations/webui_zh_CN.ts
-@@ -1046,6 +1046,110 @@ The piece hash will be checked when it is requested for the first time by a peer
+@@ -1077,6 +1077,110 @@ The piece hash will be checked when it is requested for the first time by a peer
          <source>Shadow Ban</source>
          <translation>Shadow Ban</translation>
      </message>

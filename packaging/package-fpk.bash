@@ -28,7 +28,7 @@ source=thirdparty
 platform=$target_arch
 ctl_stop=true
 service_port=8080
-checkport=true
+checkport=false
 EOF
 # Render the package's own simple shield icon without external imaging libraries.
 python3 "$here/render-icon.py" "$work/project" || fail 'Cannot render package icons (python3 required)'

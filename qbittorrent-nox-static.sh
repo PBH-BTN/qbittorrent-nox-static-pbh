@@ -2211,7 +2211,7 @@ _apply_patches() {
 		fi
 
 		if [[ ${app_name} == "qbittorrent" ]]; then
-			_apply_shield_patches || exit 1
+			_apply_shield_patches "$PWD" || exit 1
 		fi
 	fi
 }
@@ -2221,14 +2221,17 @@ _apply_patches() {
 _resolve_shield_patches_root() {
 	if [[ -d "${script_parent_path}/patches/shield" ]]; then
 		printf '%s' "${script_parent_path}/patches/shield"
-	elif [[ -d "${qbt_install_dir}/patches/shield" ]]; then
-		printf '%s' "${qbt_install_dir}/patches/shield"
+	else
+		local cache="${qbt_install_dir}/patches/remote-shield/${app_version[qbittorrent]}"
+		if [[ -f "$cache/.ready" && $(< "$cache/.ready") == "${qbt_patches_url}" ]]; then
+			printf '%s' "$cache"
+		fi
 	fi
 }
 
 _has_shield_patches() {
 	local shield_root
-	shield_root="$(_resolve_shield_patches_root)"
+	shield_root="${1:-$(_resolve_shield_patches_root)}"
 	[[ -n ${shield_root} ]] || return 1
 
 	local ver="${app_version[qbittorrent]}"
@@ -2262,37 +2265,48 @@ _collect_shield_patches() {
 	fi
 }
 
+_fetch_shield_series() {
+	local stage="$1" patch_repo sub tree
+	local -a repos
+	read -r -a repos <<< "$qbt_patches_url"
+	for patch_repo in "${repos[@]}"; do
+		_git_git clone --quiet --depth=1 --no-checkout "https://github.com/${patch_repo}" "$stage/repo" || return 1
+		tree="$(_git_git -C "$stage/repo" ls-tree -d HEAD -- patches/shield)" || return 1
+		if [[ -n $tree ]]; then
+			_git_git -C "$stage/repo" checkout HEAD -- patches/shield || return 1
+			for sub in common "${app_version[qbittorrent]}"; do
+				[[ -d "$stage/repo/patches/shield/$sub" ]] || continue
+				cp -R "$stage/repo/patches/shield/$sub" "$stage/series/" || return 1
+			done
+		fi
+		rm -rf -- "$stage/repo" || return 1
+	done
+	_has_shield_patches "$stage/series" || return 1
+	printf '%s\n' "$qbt_patches_url" > "$stage/series/.ready"
+}
+
+_prepare_shield_patches() {
+	if [[ -d "${script_parent_path}/patches/shield" ]] || [[ -n $(_resolve_shield_patches_root) ]]; then
+		_has_shield_patches
+		return $?
+	fi
+	local ver="${app_version[qbittorrent]}" root="${qbt_install_dir}/patches/remote-shield" stage
+	[[ -n $qbt_patches_url && $ver =~ ^[[:alnum:]][[:alnum:]._-]*$ ]] || return 1
+	mkdir -p "$root" || return 1
+	stage="$(mktemp -d "$root/.fetch.XXXXXXXX")" || return 1
+	if ! mkdir "$stage/series" || ! _fetch_shield_series "$stage" \
+		|| ! rm -rf -- "${root:?}/${ver:?}" || ! mv "$stage/series" "$root/$ver"; then
+		rm -rf -- "$stage"
+		return 1
+	fi
+	rmdir "$stage" || return 1
+	_has_shield_patches
+}
+
 _apply_shield_patches() {
 	local shield_root
 	shield_root="$(_resolve_shield_patches_root)"
 	local ver="${app_version[qbittorrent]}"
-
-	# A local repository's series is authoritative, even when empty or invalid.
-	if [[ ! -d "${script_parent_path}/patches/shield" ]] &&
-		! _has_shield_patches && [[ -n ${qbt_patches_url} ]]; then
-		local remote_root="${qbt_install_dir}/patches/shield"
-		mkdir -p "${remote_root}/common" "${remote_root}/${ver}"
-		local patch_repo
-		for patch_repo in ${qbt_patches_url}; do
-			local repo_branch
-			repo_branch="$(_git_git ls-remote -q --symref "https://github.com/${patch_repo}" HEAD | awk '/^ref:/{sub("refs/heads/", "", $2); print $2}')"
-			[[ ${repo_branch} =~ ^[a-zA-Z0-9._-]+$ ]] || continue
-			local sub
-			for sub in "common" "${ver}"; do
-				local api_url="https://api.github.com/repos/${patch_repo}/contents/patches/shield/${sub}?ref=${repo_branch}"
-				local listing_json="${remote_root}/listing_${sub}.json"
-				if _curl "${api_url}" -o "${listing_json}" 2> /dev/null && command -v jq > /dev/null 2>&1; then
-					local name dl_url
-					while IFS=$'\t' read -r name dl_url; do
-						[[ -n ${name} && -n ${dl_url} && ${name} == *.patch ]] || continue
-						_curl "${dl_url}" -o "${remote_root}/${sub}/${name}" 2> /dev/null || true
-					done < <(jq -r '.[]? | select(.type=="file" and .download_url != null) | "\(.name)\t\(.download_url)"' "${listing_json}" 2> /dev/null)
-				fi
-				rm -f "${listing_json}"
-			done
-		done
-		shield_root="$(_resolve_shield_patches_root)"
-	fi
 
 	if [[ -z ${shield_root} ]]; then
 		printf '%s\n' "ERROR: No Shield patches found for ${ver}." >&2
@@ -2301,7 +2315,7 @@ _apply_shield_patches() {
 
 	local -a shield_patches=()
 	local pfile source_path source_parent
-	source_path="$(cd -- "${qbt_dl_folder_path}" && pwd -P)" || return 1
+	source_path="$(cd -- "${1:-$qbt_dl_folder_path}" && pwd -P)" || return 1
 	source_parent="$(dirname -- "${source_path}")"
 	mapfile -t shield_patches < <(_collect_shield_patches "${shield_root}" "${ver}")
 	if ((${#shield_patches[@]} == 0)); then
@@ -2311,9 +2325,9 @@ _apply_shield_patches() {
 
 	for pfile in "${shield_patches[@]}"; do
 		printf '\n%b\n\n' " ${unicode_green_circle} Applying ShieldEdition patch: ${color_cyan_light}${pfile##*/}${color_end}"
-		if [[ -s ${pfile} ]] &&
-			GIT_CEILING_DIRECTORIES="${source_parent}" git -C "${source_path}" apply --check --whitespace=nowarn "${pfile}" &&
-			GIT_CEILING_DIRECTORIES="${source_parent}" git -C "${source_path}" apply --whitespace=nowarn "${pfile}"; then
+		if [[ -s ${pfile} ]] \
+			&& GIT_CEILING_DIRECTORIES="${source_parent}" git -C "${source_path}" apply --check --whitespace=nowarn "${pfile}" \
+			&& GIT_CEILING_DIRECTORIES="${source_parent}" git -C "${source_path}" apply --whitespace=nowarn "${pfile}"; then
 			continue
 		fi
 		printf '\n%b\n\n' " ${unicode_red_circle} Failed to apply ShieldEdition patch: ${pfile##*/}"
@@ -4488,7 +4502,7 @@ _qbittorrent() {
 #######################################################################################################################################################
 skipped_false=0
 for app_name in "${qbt_modules_install_processed[@]}"; do
-	if [[ ${app_name} == "qbittorrent" ]] && ! _has_shield_patches; then
+	if [[ ${app_name} == "qbittorrent" ]] && ! _prepare_shield_patches; then
 		printf '%s\n' "ERROR: Missing or empty Shield patches for ${app_version[qbittorrent]}; refusing an unpatched Shield build." >&2
 		exit 1
 	fi

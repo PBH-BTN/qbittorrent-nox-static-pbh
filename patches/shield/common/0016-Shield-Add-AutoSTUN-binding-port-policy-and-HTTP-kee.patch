@@ -554,7 +554,7 @@ index df5d4f5..e7f35a3 100644
          virtual void refreshAntiLeechIPSubscriptions() = 0;
          virtual bool isAntiLeechShadowBanEnabled() const = 0;
 diff --git a/src/base/bittorrent/sessionimpl.cpp b/src/base/bittorrent/sessionimpl.cpp
-index 366020f..d12918b 100644
+index e418c55..fd09cbd 100644
 --- a/src/base/bittorrent/sessionimpl.cpp
 +++ b/src/base/bittorrent/sessionimpl.cpp
 @@ -28,6 +28,7 @@
