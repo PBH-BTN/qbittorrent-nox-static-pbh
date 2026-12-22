@@ -36,9 +36,9 @@
 ### 工具链与静态链接
 - **静态链接**：工具链二进制同时传递 `-static` 与 `--static`，避免遗漏 POSIX 线程等基础依赖。
 - **LTO 与链接器**：
-  - `userdocs/musl-cross-make` 为动态链接工具链，支持 LTO（`-flto`）与 `mold`。
-  - **构建脚本**：设置 `qbt_linker_mold=yes`。
-  - **原生工具链**：传递 `-fuse-ld=mold`。
+    - `userdocs/musl-cross-make` 为动态链接工具链，支持 LTO（`-flto`）与 `mold`。
+    - **构建脚本**：设置 `qbt_linker_mold=yes`。
+    - **原生工具链**：传递 `-fuse-ld=mold`。
 - **LDFLAGS**：仅在最终链接阶段设置链接器参数。
 - **OpenSSL**：不要使用 `openssl -static`（会禁用线程支持）；在 musl 上使用正确的 `-static-pie` 参数。
 

@@ -52,7 +52,9 @@ if [[ $1 == qbittorrent ]]; then
 fi
 EOF
 version="$(head -n 1 "${project}/shield-versions")"
-arch="$(head -n 1 "${project}/shield-architectures")"
+# Test the module graph against a native target without requiring binfmt.
+arch="$(uname -m)"
+printf '%s\n' "$arch" > "${project}/shield-architectures"
 export SHIELD_EXPECT_VERSION="$version" SHIELD_EXPECT_ARCH="$arch"
 failed=0
 for lt in 1.2 2.0; do

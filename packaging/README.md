@@ -76,7 +76,7 @@ Debian 的旧架构 / ports 名称不代表当前 Debian stable 支持该 CPU。
 
 - **deb**：独立系统用户、systemd 服务 `qbittorrent-shield-lt1.service` / `qbittorrent-shield-lt2.service`。安装不自动启用或启动服务；管理员使用 `systemctl enable --now qbittorrent-shield-lt2`。配置与默认下载位于 `/var/lib/qbittorrent-shield-lt2/`，升级、卸载及 purge 均不由脚本删除；不删除用户。升级后可 `systemctl restart qbittorrent-shield-lt2`。可用 systemd drop-in 调整参数 / 授权额外目录，默认沙箱禁止写入系统和 home。
 - **SPK**：DSM 7+，`conf/privilege` 交给套件中心以专用用户运行。配置、日志、下载使用 `SYNOPKG_PKGVAR`，不放在被升级替换的 target 内。若需要写入其他共享目录，管理员应通过 DSM 系统内部用户权限明确授权，不赋 root 或 `777`。可在包数据目录 `webui-port` 文件中设置另一个非特权端口后重启。
-- **FPK**：`config/privilege` 使用 `run-as=package`，配置和日志在 `TRIM_PKGVAR`；`config/resource` 声明专用下载共享目录并让 fnOS 授予包用户访问权。不写破坏性卸载 / 升级钩子；最终数据保留行为还取决于 NAS 管理器及管理员的卸载选择。当前 manifest 声明固定 WebUI 端口 8080。
+- **FPK**：`config/privilege` 使用 `run-as=package`，配置和日志在 `TRIM_PKGVAR`；`config/resource` 声明专用下载共享目录并让 fnOS 授予包用户访问权。不写破坏性卸载 / 升级钩子；最终数据保留行为还取决于 NAS 管理器及管理员的卸载选择。manifest 默认端口为 8080，关闭固定端口预检，由启动脚本检查实际配置的端口。
 - NAS 服务只有在进程仍存活且 WebUI TCP 端口可连接时才返回启动成功；停止使用 TERM 并等待最多 120 秒。PID 必须指向本包二进制才会被操作。
 - WebUI 默认 8080。LT1/LT2 可以共存安装，但默认端口相同，不应同时启动；先调整某一实例配置。不会关闭 qBittorrent 登录验证或写入固定密码。首次启动凭据请查应用日志。所有非交互式服务均传入 `--confirm-legal-notice`，部署前请阅读并接受上游法律声明。
 

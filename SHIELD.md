@@ -44,7 +44,7 @@ git commit -m "Update Shield patches"
 
 ## 本地静态构建
 
-需要 Linux、Docker 兼容运行时及网络。首次构建会下载交叉工具链和依赖。
+需要 Linux、Docker 兼容运行时及网络。首次构建会下载交叉工具链和依赖。跨架构构建需要在 Docker 宿主机上使用 QEMU 和 binfmt_misc 执行目标架构的 Qt 工具。请先安装发行版的 qemu-user-static 和 binfmt-support 或等效组件，确认 /proc/sys/fs/binfmt_misc 下对应的 qemu-* 项已启用且 flags 包含 F。脚本只读检查注册状态，x86_64 宿主构建 x86 时假定内核支持 32 位程序。
 
 ```bash
 bash scripts/build-static.bash --version 5.3.1 --arch x86_64 --libtorrent 2.0

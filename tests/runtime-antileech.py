@@ -122,9 +122,15 @@ class Runtime:
         self.binary = binary
         self.library_path = library_path
         self.base = f"http://127.0.0.1:{self.webport}/api/v2/"
+        self.offline = set()
+        offline = self.offline
         class LocalHTTP(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path in offline:
+                    self.send_error(503)
+                    return
                 body = (b"127.0.0.1/32\n" if self.path == "/blocklist"
+                        else b"192.0.2.1/32\n" if self.path == "/other"
                         else bencode({b"interval": 3600, b"peers": b""}))
                 self.send_response(200)
                 self.end_headers()
@@ -405,6 +411,22 @@ class Runtime:
         check(not private.closed and self.count() == before + 1,
               "subscription localhost IP does not reject exempt private peer")
         private.close()
+        def expect_ranges(urls, count):
+            self.prefs(shield_ip_subscriptions=urls, shield_ip_update_interval=0)
+            for _ in range(80):
+                stats = self.getprefs()["shield_statistics"]
+                if not stats["updating"]:
+                    break
+                time.sleep(0.15)
+            check(not stats["updating"] and stats["ip_ranges"] == count and stats["last_error"],
+                  f"partial subscription refresh keeps {count} ranges for {len(urls)} sources")
+
+        other = url.replace("/blocklist", "/other")
+        self.offline.update(("/blocklist", "/other", "/blocklist-offline"))
+        expect_ranges([url, other], 1)
+        self.offline.remove("/other")
+        expect_ranges([url, other, url + "-offline"], 2)
+        expect_ranges([url], 1)
         self.prefs(shield_ip_subscriptions=[])
         for _ in range(50):
             if self.getprefs()["shield_statistics"]["ip_ranges"] == 0:
@@ -417,6 +439,18 @@ class Runtime:
         restored.close()
 
     def cleanup(self):
+        try:
+            self.collect_diagnostics()
+        finally:
+            try:
+                result = subprocess.run(["docker", "stop", "--time", "5", self.name],
+                                        capture_output=True)
+                print("CLEANUP docker stop exit", result.returncode, flush=True)
+            finally:
+                self.http.shutdown()
+                self.http.server_close()
+
+    def collect_diagnostics(self):
         (self.work / "wire.json").write_text(json.dumps([
             {"torrent": peer.torrent, "sent_handshake_hex": peer.sent_handshake.hex(),
              "received_handshake_hex": peer.handshake.hex() if peer.handshake else None,
@@ -433,11 +467,6 @@ class Runtime:
             pass
         logs = subprocess.run(["docker", "logs", self.name], capture_output=True)
         (self.work / "qbittorrent.log").write_bytes(logs.stdout + logs.stderr)
-        result = subprocess.run(["docker", "stop", "--time", "5", self.name],
-                                capture_output=True)
-        print("CLEANUP docker stop exit", result.returncode, flush=True)
-        self.http.shutdown()
-        self.http.server_close()
 
 
 if __name__ == "__main__":

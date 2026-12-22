@@ -11,7 +11,7 @@ Package: $name
 Version: $version-$revision
 Architecture: $target_arch
 Maintainer: qBittorrent-ShieldEdition contributors
-Depends: bash, adduser
+Depends: bash, adduser, ca-certificates
 Section: net
 Priority: optional
 Description: qBittorrent-ShieldEdition static headless client (libtorrent $libtorrent)

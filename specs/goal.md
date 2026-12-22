@@ -43,18 +43,18 @@
 ### 反吸血引擎与 WebUI 选项卡（“反吸血”）
 - **忽略私有种子**：默认选中；勾选后，下方所有 Shield 过滤器（含规则、IP 订阅、封禁未知 Peer、Shadow Ban）全部忽略私有种子。
 - **PeerID 与 ClientName 过滤器**：
-  - 类似 PeerBanHelper，支持 `startswith`、`endswith`、`contains`、`equals` 与 `regex` 五种匹配模式。
-  - 两种规则均需支持**备注（comment）**，随规则持久化保存，不参与匹配。
+    - 类似 PeerBanHelper，支持 `startswith`、`endswith`、`contains`、`equals` 与 `regex` 五种匹配模式。
+    - 两种规则均需支持**备注（comment）**，随规则持久化保存，不参与匹配。
 - **订阅 IP 过滤器**：
-  - 支持添加一个或多个网络 IP 过滤器列表（例如 `https://github.com/PBH-BTN/BTN-Collected-Rules/blob/main/combine/all.txt`）。
-  - 支持用户配置更新间隔时间，默认 `30` 分钟。
+    - 支持添加一个或多个网络 IP 过滤器列表（例如 `https://github.com/PBH-BTN/BTN-Collected-Rules/blob/main/combine/all.txt`）。
+    - 支持用户配置更新间隔时间，默认 `30` 分钟。
 - **封禁未知 Peer（参考 qbEE）**：
-  - 参见 [qBittorrent-Enhanced-Edition@be73f06](https://github.com/c0re100/qBittorrent-Enhanced-Edition/commit/be73f06900a35ab294c56cfaf968bb6086ec562b)，放在“反吸血”选项卡下（不放在“高级”），并遵守“忽略私有种子”。
-  - 勾选后，对不提供 PeerID 或不提供 PeerClientName 的连接自动断开拒绝（按本分支明确需求判定，不附加地域限制）。
+    - 参见 [qBittorrent-Enhanced-Edition@be73f06](https://github.com/c0re100/qBittorrent-Enhanced-Edition/commit/be73f06900a35ab294c56cfaf968bb6086ec562b)，放在“反吸血”选项卡下（不放在“高级”），并遵守“忽略私有种子”。
+    - 勾选后，对不提供 PeerID 或不提供 PeerClientName 的连接自动断开拒绝（按本分支明确需求判定，不附加地域限制）。
 - **Shadow Ban（参考 qbEE `shadowBanPeer`）**：
-  - 参见上述 qbEE 提交中的实际实现：对配置 IP 列表内的 Peer 吞掉上传请求且阻止本地向其发起下载请求（不断连，不自动将过滤命中加入封禁历史），遵守“忽略私有种子”。
+    - 参见上述 qbEE 提交中的实际实现：对配置 IP 列表内的 Peer 吞掉上传请求且阻止本地向其发起下载请求（不断连，不自动将过滤命中加入封禁历史），遵守“忽略私有种子”。
 - **统计信息**：
-  - 仅统计当前 BitTorrent session 累计拒绝的 Peer 连接次数（最多可按每个 torrent task 单独统计累计总量），**不保存或追踪具体的被拒 Peer 列表/历史**，避免内存占用增长。
+    - 仅统计当前 BitTorrent session 累计拒绝的 Peer 连接次数（最多可按每个 torrent task 单独统计累计总量），**不保存或追踪具体的被拒 Peer 列表/历史**，避免内存占用增长。
 
 ### `/api/v2/sync/torrentPeers` 扩展字段
 - `ext_raw_peer_id_client`：未经任何处理的原始 PeerID 字节，使用 Base64 编码为字符串。

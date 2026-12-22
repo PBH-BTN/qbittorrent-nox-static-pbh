@@ -88,6 +88,11 @@ run env TRIM_APPDEST="$nas_target" TRIM_PKGVAR="$work/state" TRIM_DATA_SHARE_PAT
 	bash "$work/spk/scripts/start-stop-status" start
 run curl --fail --silent http://127.0.0.1:18080/
 run env TRIM_APPDEST="$nas_target" TRIM_PKGVAR="$work/state" TRIM_DATA_SHARE_PATHS="$work/downloads" \
+	bash "$work/spk/scripts/start-stop-status" start
+: > "$work/state/webui-port"
+expect 1 env TRIM_APPDEST="$nas_target" TRIM_PKGVAR="$work/state" TRIM_DATA_SHARE_PATHS="$work/downloads" \
+	bash "$work/spk/scripts/start-stop-status" start
+run env TRIM_APPDEST="$nas_target" TRIM_PKGVAR="$work/state" TRIM_DATA_SHARE_PATHS="$work/downloads" \
 	bash "$work/spk/scripts/start-stop-status" status
 run env TRIM_APPDEST="$nas_target" TRIM_PKGVAR="$work/state" TRIM_DATA_SHARE_PATHS="$work/downloads" \
 	bash "$work/spk/scripts/start-stop-status" stop
@@ -114,7 +119,7 @@ if [[ -n ${2:-} ]]; then
 fi
 if [[ ${RUN_DOCKER:-0} == 1 ]]; then
 	run docker run --rm -v "$work/out:/packages:ro" debian:trixie bash -c '
-		apt-get update && apt-get install -y --no-install-recommends adduser || exit 1
+		apt-get update && apt-get install -y --no-install-recommends adduser ca-certificates || exit 1
 		dpkg-deb --info /packages/'"$stem"'.deb || exit 1
 		dpkg -i /packages/'"$stem"'.deb || exit 1
 		id qbittorrent-shield-lt2 || exit 1
@@ -130,7 +135,7 @@ if [[ ${RUN_DOCKER:-0} == 1 ]]; then
 		-v "$work/config:/config" -v "$work/docker-downloads:/downloads" \
 		qbittorrent-shield:lt2-1.0.0-1-x86_64
 	run docker exec "$container" sh -c 'for n in 1 2 3 4 5; do test -s /config/identity && exit 0; sleep 1; done; exit 1'
-	run docker exec "$container" wget -qO- http://127.0.0.1:8080/
+	run docker exec "$container" sh -c 'for n in 1 2 3 4 5; do wget -T 2 -qO- http://127.0.0.1:8080/ && exit 0; sleep 1; done; exit 1'
 	run docker exec "$container" grep -Fx 'uid=1234 gid=2345' /config/identity
 	run docker exec "$container" sh -c 'test "$(awk "/^Uid:/{print \$2}" /proc/1/status)" = 1234'
 	run docker stop -t 10 "$container"

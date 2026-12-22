@@ -1,0 +1,737 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Sun, 20 Dec 2026 06:20:30 +0800
+Subject: [PATCH] Shield: Add native anti-leech settings and social extension
+ details
+
+---
+ src/gui/CMakeLists.txt                 |   2 +
+ src/gui/optionsdialog.cpp              |  11 ++
+ src/gui/optionsdialog.h                |   2 +
+ src/gui/properties/peerlistsortmodel.h |   3 +-
+ src/gui/properties/peerlistwidget.cpp  |  60 ++++++
+ src/gui/properties/peerlistwidget.h    |   3 +
+ src/gui/shieldsettings.cpp             | 264 +++++++++++++++++++++++++
+ src/gui/shieldsettings.h               |  69 +++++++
+ src/lang/qbittorrent_zh_CN.ts          | 157 +++++++++++++++
+ 9 files changed, 570 insertions(+), 1 deletion(-)
+ create mode 100644 src/gui/shieldsettings.cpp
+ create mode 100644 src/gui/shieldsettings.h
+
+diff --git a/src/gui/CMakeLists.txt b/src/gui/CMakeLists.txt
+index d4a1e70..05fe1f8 100644
+--- a/src/gui/CMakeLists.txt
++++ b/src/gui/CMakeLists.txt
+@@ -45,6 +45,7 @@ add_library(qbt_gui STATIC
+     addnewtorrentdialog.h
+     addtorrentparamswidget.h
+     advancedsettings.h
++    shieldsettings.h
+     autoexpandabledialog.h
+     banlistoptionsdialog.h
+     color.h
+@@ -156,6 +157,7 @@ add_library(qbt_gui STATIC
+     addnewtorrentdialog.cpp
+     addtorrentparamswidget.cpp
+     advancedsettings.cpp
++    shieldsettings.cpp
+     autoexpandabledialog.cpp
+     banlistoptionsdialog.cpp
+     cookiesdialog.cpp
+diff --git a/src/gui/optionsdialog.cpp b/src/gui/optionsdialog.cpp
+index ba5911f..03beb06 100644
+--- a/src/gui/optionsdialog.cpp
++++ b/src/gui/optionsdialog.cpp
+@@ -72,6 +72,7 @@
+ #include "base/utils/random.h"
+ #include "base/utils/sslkey.h"
+ #include "advancedsettings.h"
++#include "shieldsettings.h"
+ #include "banlistoptionsdialog.h"
+ #include "interfaces/iguiapplication.h"
+ #include "ipsubnetwhitelistoptionsdialog.h"
+@@ -188,6 +189,11 @@ OptionsDialog::OptionsDialog(IGUIApplication *app, QWidget *parent)
+ #else
+     m_ui->tabSelection->item(TAB_WEBUI)->setIcon(UIThemeManager::instance()->getIcon(u"preferences-webui"_s, u"network-server"_s));
+ #endif
++    m_shieldSettings = new ShieldSettings(m_ui->tabOption);
++    m_ui->tabOption->addWidget(m_shieldSettings);
++    m_ui->tabSelection->addItem(new QListWidgetItem(UIThemeManager::instance()->getIcon(u"security-high"_s)
++        , ShieldSettings::tr("Anti-Leech")));
++    connect(m_shieldSettings, &ShieldSettings::settingsChanged, this, &ThisType::enableApplyButton);
+     m_ui->tabSelection->item(TAB_ADVANCED)->setIcon(UIThemeManager::instance()->getIcon(u"preferences-advanced"_s, u"preferences-other"_s));
+ 
+     // set uniform size for all icons
+@@ -1851,6 +1857,11 @@ bool OptionsDialog::applySettings()
+     }
+ #endif
+ 
++    if (!m_shieldSettings->apply())
++    {
++        m_ui->tabSelection->setCurrentRow(m_ui->tabOption->indexOf(m_shieldSettings));
++        return false;
++    }
+     saveOptions();
+     return true;
+ }
+diff --git a/src/gui/optionsdialog.h b/src/gui/optionsdialog.h
+index 936bcd1..8a84f21 100644
+--- a/src/gui/optionsdialog.h
++++ b/src/gui/optionsdialog.h
+@@ -39,6 +39,7 @@
+ class QListWidgetItem;
+ 
+ class AdvancedSettings;
++class ShieldSettings;
+ 
+ // actions on double-click on torrents
+ enum DoubleClickAction
+@@ -208,6 +209,7 @@ private:
+ 
+     QPushButton *m_applyButton = nullptr;
+ 
++    ShieldSettings *m_shieldSettings = nullptr;
+     AdvancedSettings *m_advancedSettings = nullptr;
+ 
+     bool m_refreshingIpFilter = false;
+diff --git a/src/gui/properties/peerlistsortmodel.h b/src/gui/properties/peerlistsortmodel.h
+index 53f937f..fe03f1c 100644
+--- a/src/gui/properties/peerlistsortmodel.h
++++ b/src/gui/properties/peerlistsortmodel.h
+@@ -40,7 +40,8 @@ class PeerListSortModel final : public QSortFilterProxyModel
+ public:
+     enum
+     {
+-        UnderlyingDataRole = Qt::UserRole
++        UnderlyingDataRole = Qt::UserRole,
++        SocialExtRole
+     };
+ 
+     explicit PeerListSortModel(QObject *parent = nullptr);
+diff --git a/src/gui/properties/peerlistwidget.cpp b/src/gui/properties/peerlistwidget.cpp
+index 40daaca..36d121e 100644
+--- a/src/gui/properties/peerlistwidget.cpp
++++ b/src/gui/properties/peerlistwidget.cpp
+@@ -33,7 +33,13 @@
+ 
+ #include <QApplication>
+ #include <QClipboard>
++#include <QDialog>
++#include <QDialogButtonBox>
+ #include <QFuture>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QPlainTextEdit>
++#include <QVBoxLayout>
+ #include <QHeaderView>
+ #include <QHostAddress>
+ #include <QList>
+@@ -126,6 +132,9 @@ PeerListWidget::PeerListWidget(PropertiesWidget *parent)
+     m_listModel->setHeaderData(PeerListColumns::RELEVANCE, Qt::Horizontal, tr("Relevance", "i.e: How relevant this peer is to us. How many pieces it has that we don't."));
+     m_listModel->setHeaderData(PeerListColumns::CONTRIBUTION, Qt::Horizontal, tr("Contribution", "i.e: How much of this peer's current progress was provided by us"));
+     m_listModel->setHeaderData(PeerListColumns::DOWNLOADING_PIECE, Qt::Horizontal, tr("Files", "i.e. files that are being downloaded right now"));
++    m_listModel->setHeaderData(SOCIAL_EMAIL, Qt::Horizontal, tr("Email"));
++    m_listModel->setHeaderData(SOCIAL_NAME, Qt::Horizontal, tr("Social name"));
++    m_listModel->setHeaderData(EXTENSIONS, Qt::Horizontal, tr("Extensions"));
+     // Set header text alignment
+     m_listModel->setHeaderData(PeerListColumns::PORT, Qt::Horizontal, QVariant(Qt::AlignRight | Qt::AlignVCenter), Qt::TextAlignmentRole);
+     m_listModel->setHeaderData(PeerListColumns::PROGRESS, Qt::Horizontal, QVariant(Qt::AlignRight | Qt::AlignVCenter), Qt::TextAlignmentRole);
+@@ -141,6 +150,29 @@ PeerListWidget::PeerListWidget(PropertiesWidget *parent)
+     m_proxyModel->setSourceModel(m_listModel);
+     m_proxyModel->setSortCaseSensitivity(Qt::CaseInsensitive);
+     setModel(m_proxyModel);
++    connect(this, &QAbstractItemView::doubleClicked, this, [this](const QModelIndex &index)
++    {
++        if ((index.column() < SOCIAL_EMAIL) || (index.column() > EXTENSIONS))
++            return;
++        const auto info = index.siblingAtColumn(EXTENSIONS).data(PeerListSortModel::SocialExtRole).toJsonObject();
++        if (info.isEmpty())
++            return;
++
++        QDialog dialog(this);
++        dialog.setWindowTitle(tr("Peer extension details - %1").arg(index.siblingAtColumn(IP).data().toString()));
++        auto *layout = new QVBoxLayout(&dialog);
++        auto *details = new QPlainTextEdit(&dialog);
++        details->setReadOnly(true);
++        const QString summary = tr("Email") + u": "_s + index.siblingAtColumn(SOCIAL_EMAIL).data().toString()
++            + u'\n' + tr("Social name") + u": "_s + index.siblingAtColumn(SOCIAL_NAME).data().toString();
++        details->setPlainText(summary + u"\n\n"_s + QString::fromUtf8(QJsonDocument(info).toJson(QJsonDocument::Indented)));
++        layout->addWidget(details);
++        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
++        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
++        layout->addWidget(buttons);
++        dialog.resize(560, 420);
++        dialog.exec();
++    });
+ 
+     hideColumn(PeerListColumns::IP_HIDDEN);
+     hideColumn(PeerListColumns::COL_COUNT);
+@@ -500,6 +532,34 @@ void PeerListWidget::updatePeer(const int row, const BitTorrent::Torrent *torren
+     const QString peerIdClient = peer.peerIdClient().toHtmlEscaped();
+     setModelData(m_listModel, row, PeerListColumns::PEERID_CLIENT, peerIdClient, peerIdClient);
+ 
++    const auto info = peer.socialExtInfo();
++    const QModelIndex extensions = m_listModel->index(row, EXTENSIONS);
++    if (!extensions.data(PeerListSortModel::SocialExtRole).isValid() || (extensions.data(PeerListSortModel::SocialExtRole).toJsonObject() != info))
++    {
++        QStringList emails;
++        QStringList names;
++        int unknown = 0;
++        for (const auto &provider : info.value(u"p").toArray())
++        {
++            const auto entry = provider.toObject();
++            const auto type = entry.value(u"t").toString();
++            const auto details = entry.value(u"i").toObject();
++            if ((type == u"email") && details.value(u"addresses").isString())
++                emails.append(details.value(u"addresses").toString());
++            else if ((type == u"name") && details.value(u"name").isString())
++                names.append(details.value(u"name").toString());
++            else
++                ++unknown;
++        }
++        const QString hint = info.isEmpty() ? QString() : tr("Double-click to view extension details");
++        const QString email = emails.join(u", "_s);
++        const QString name = names.join(u", "_s);
++        setModelData(m_listModel, row, SOCIAL_EMAIL, email, email, {}, hint);
++        setModelData(m_listModel, row, SOCIAL_NAME, name, name, {}, hint);
++        setModelData(m_listModel, row, EXTENSIONS, info.isEmpty() ? QString() : (unknown ? tr("Details (%1)").arg(unknown) : tr("Details")), unknown, {}, hint);
++        m_listModel->setData(extensions, info, PeerListSortModel::SocialExtRole);
++    }
++
+     const QString downSpeed = (hideZeroValues && (peer.payloadDownSpeed() <= 0))
+             ? QString() : Utils::Misc::friendlyUnit(peer.payloadDownSpeed(), true);
+     setModelData(m_listModel, row, PeerListColumns::DOWN_SPEED, downSpeed, peer.payloadDownSpeed(), intDataTextAlignment);
+diff --git a/src/gui/properties/peerlistwidget.h b/src/gui/properties/peerlistwidget.h
+index 63444ef..8a1e4d0 100644
+--- a/src/gui/properties/peerlistwidget.h
++++ b/src/gui/properties/peerlistwidget.h
+@@ -71,6 +71,9 @@ public:
+         RELEVANCE,
+         DOWNLOADING_PIECE,
+         CONTRIBUTION,
++        SOCIAL_EMAIL,
++        SOCIAL_NAME,
++        EXTENSIONS,
+         IP_HIDDEN,
+ 
+         COL_COUNT
+diff --git a/src/gui/shieldsettings.cpp b/src/gui/shieldsettings.cpp
+new file mode 100644
+index 0000000..be1aaed
+--- /dev/null
++++ b/src/gui/shieldsettings.cpp
+@@ -0,0 +1,264 @@
++/*
++ * Bittorrent Client using Qt and libtorrent.
++ * Copyright (C) 2026  qBittorrent-ShieldEdition Contributors
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
++ *
++ * In addition, as a special exception, the copyright holders give permission to
++ * link this program with the OpenSSL project's "OpenSSL" library (or with
++ * modified versions of it that use the same license as the "OpenSSL" library),
++ * and distribute the linked executables. You must obey the GNU General Public
++ * License in all respects for all of the code used other than "OpenSSL".  If you
++ * modify file(s), you may extend this exception to your version of the file(s),
++ * but you are not obligated to do so. If you do not wish to do so, delete this
++ * exception statement from your version.
++ */
++
++#include "shieldsettings.h"
++
++#include <QCheckBox>
++#include <QComboBox>
++#include <QHeaderView>
++#include <QHostAddress>
++#include <QJsonArray>
++#include <QJsonObject>
++#include <QLabel>
++#include <QMessageBox>
++#include <QPlainTextEdit>
++#include <QPushButton>
++#include <QRegularExpression>
++#include <QSpinBox>
++#include <QTableWidget>
++#include <QTabWidget>
++#include <QTimer>
++#include <QVBoxLayout>
++
++#include "base/bittorrent/session.h"
++#include "base/net/downloadmanager.h"
++
++using namespace Qt::Literals::StringLiterals;
++
++namespace
++{
++    QStringList lines(const QPlainTextEdit *editor)
++    {
++        QStringList result;
++        for (const QString &line : editor->toPlainText().split(u'\n'))
++        {
++            const QString value = line.trimmed();
++            if (!value.isEmpty())
++                result.append(value);
++        }
++        result.removeDuplicates();
++        return result;
++    }
++}
++
++ShieldSettings::ShieldSettings(QWidget *parent)
++    : QWidget(parent)
++{
++    auto *session = BitTorrent::Session::instance();
++    auto *layout = new QVBoxLayout(this);
++    m_private = new QCheckBox(tr("Ignore private torrents"), this);
++    m_private->setChecked(session->isAntiLeechIgnorePrivateTorrents());
++    m_unknown = new QCheckBox(tr("Ban unknown peers"), this);
++    m_unknown->setChecked(session->isAntiLeechBanUnknownPeers());
++    layout->addWidget(m_private);
++    layout->addWidget(m_unknown);
++    m_tabs = new QTabWidget(this);
++    layout->addWidget(m_tabs);
++    m_peerIDs = addRulesPage(tr("Peer ID"), session->antiLeechPeerIdRules());
++    m_clients = addRulesPage(tr("Client name"), session->antiLeechClientNameRules());
++
++    auto *subscriptions = new QWidget(m_tabs);
++    m_tabs->addTab(subscriptions, tr("IP subscriptions"));
++    auto *urls = new QVBoxLayout(subscriptions);
++    urls->addWidget(new QLabel(tr("Subscription URLs (one per line)"), subscriptions));
++    m_urls = new QPlainTextEdit(session->antiLeechIPSubscriptions().join(u'\n'), subscriptions);
++    m_urls->setLineWrapMode(QPlainTextEdit::NoWrap);
++    urls->addWidget(m_urls);
++    auto *controls = new QHBoxLayout;
++    urls->addLayout(controls);
++    controls->addWidget(new QLabel(tr("Update interval (minutes)"), subscriptions));
++    m_interval = new QSpinBox(subscriptions);
++    m_interval->setRange(0, 10080);
++    m_interval->setSpecialValueText(tr("Disabled"));
++    m_interval->setValue(session->antiLeechIPUpdateIntervalMinutes());
++    controls->addWidget(m_interval);
++    controls->addStretch();
++    auto *refresh = new QPushButton(tr("Refresh saved subscriptions"), subscriptions);
++    controls->addWidget(refresh);
++    connect(refresh, &QPushButton::clicked, session, &BitTorrent::Session::refreshAntiLeechIPSubscriptions);
++    connect(refresh, &QPushButton::clicked, this, &ShieldSettings::updateStatus);
++
++    auto *shadow = new QWidget(m_tabs);
++    m_tabs->addTab(shadow, tr("Shadow Ban"));
++    auto *addresses = new QVBoxLayout(shadow);
++    m_shadow = new QCheckBox(tr("Enable Shadow Ban"), shadow);
++    m_shadow->setChecked(session->isAntiLeechShadowBanEnabled());
++    addresses->addWidget(m_shadow);
++    addresses->addWidget(new QLabel(tr("IP addresses (one per line)"), shadow));
++    m_ips = new QPlainTextEdit(session->antiLeechShadowBannedIPs().join(u'\n'), shadow);
++    addresses->addWidget(m_ips);
++
++    m_status = new QLabel(this);
++    m_status->setTextFormat(Qt::PlainText);
++    m_status->setWordWrap(true);
++    layout->addWidget(m_status);
++    auto *timer = new QTimer(this);
++    connect(timer, &QTimer::timeout, this, [this] { if (isVisible()) updateStatus(); });
++    timer->start(1000);
++    updateStatus();
++
++    connect(this, &ShieldSettings::settingsChanged, this, [this] { m_dirty = true; });
++    for (auto *box : {m_private, m_unknown, m_shadow})
++        connect(box, &QCheckBox::toggled, this, &ShieldSettings::settingsChanged);
++    for (auto *editor : {m_urls, m_ips})
++        connect(editor, &QPlainTextEdit::textChanged, this, &ShieldSettings::settingsChanged);
++    connect(m_interval, &QSpinBox::valueChanged, this, &ShieldSettings::settingsChanged);
++}
++
++QTableWidget *ShieldSettings::addRulesPage(const QString &title, const QJsonArray &rules)
++{
++    auto *page = new QWidget(m_tabs);
++    m_tabs->addTab(page, title);
++    auto *layout = new QVBoxLayout(page);
++    auto *table = new QTableWidget(0, 4, page);
++    table->setHorizontalHeaderLabels({tr("Enabled"), tr("Match"), tr("Pattern"), tr("Comment")});
++    table->setSelectionBehavior(QAbstractItemView::SelectRows);
++    table->setSelectionMode(QAbstractItemView::SingleSelection);
++    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
++    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
++    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
++    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
++    layout->addWidget(table);
++    for (const auto &entry : rules)
++        addRule(table, entry.toObject());
++    connect(table, &QTableWidget::itemChanged, this, &ShieldSettings::settingsChanged);
++    auto *buttons = new QHBoxLayout;
++    layout->addLayout(buttons);
++    auto *add = new QPushButton(tr("Add rule"), page);
++    auto *remove = new QPushButton(tr("Remove rule"), page);
++    buttons->addWidget(add);
++    buttons->addWidget(remove);
++    buttons->addStretch();
++    connect(add, &QPushButton::clicked, this, [this, table]
++    {
++        addRule(table, {});
++        table->setCurrentCell(table->rowCount() - 1, 2);
++        table->editItem(table->currentItem());
++    });
++    connect(remove, &QPushButton::clicked, this, [this, table]
++    {
++        if (table->currentRow() >= 0)
++        {
++            table->removeRow(table->currentRow());
++            emit settingsChanged();
++        }
++    });
++    return table;
++}
++
++void ShieldSettings::addRule(QTableWidget *table, const QJsonObject &rule)
++{
++    const int row = table->rowCount();
++    table->insertRow(row);
++    auto *enabled = new QTableWidgetItem;
++    enabled->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable | Qt::ItemIsSelectable);
++    enabled->setCheckState(rule.value(u"enabled").toBool(true) ? Qt::Checked : Qt::Unchecked);
++    table->setItem(row, 0, enabled);
++    auto *match = new QComboBox(table);
++    match->addItem(tr("Starts with"), u"startswith"_s);
++    match->addItem(tr("Ends with"), u"endswith"_s);
++    match->addItem(tr("Contains"), u"contains"_s);
++    match->addItem(tr("Equals"), u"equals"_s);
++    match->addItem(tr("Regular expression"), u"regex"_s);
++    match->setCurrentIndex(match->findData(rule.value(u"matchType").toString(u"contains"_s)));
++    connect(match, &QComboBox::currentIndexChanged, this, &ShieldSettings::settingsChanged);
++    table->setCellWidget(row, 1, match);
++    table->setItem(row, 2, new QTableWidgetItem(rule.value(u"pattern").toString()));
++    table->setItem(row, 3, new QTableWidgetItem(rule.value(u"comment").toString()));
++}
++
++void ShieldSettings::updateStatus()
++{
++    const auto stats = BitTorrent::Session::instance()->antiLeechStatistics();
++    const QString last = stats.value(u"last_update").toString();
++    QString text = tr("Rejected peers: %1    IP ranges: %2    %3\nLast update: %4")
++        .arg(stats.value(u"rejected_peers").toInteger()).arg(stats.value(u"ip_ranges").toInteger())
++        .arg(stats.value(u"updating").toBool() ? tr("Updating") : tr("Idle"), last.isEmpty() ? tr("Never") : last);
++    const QString error = stats.value(u"last_error").toString();
++    if (!error.isEmpty())
++        text += u'\n' + error;
++    m_status->setText(text);
++}
++
++bool ShieldSettings::apply()
++{
++    if (!m_dirty)
++        return true;
++
++    const auto invalid = [this](QWidget *widget, const QString &message)
++    {
++        m_tabs->setCurrentWidget(widget->parentWidget());
++        widget->setFocus();
++        QMessageBox::warning(this, tr("Anti-Leech"), message);
++        return false;
++    };
++
++    QJsonArray peerIDs;
++    QJsonArray clients;
++    for (auto *table : {m_peerIDs, m_clients})
++    {
++        for (int row = 0; row < table->rowCount(); ++row)
++        {
++            const QString type = static_cast<QComboBox *>(table->cellWidget(row, 1))->currentData().toString();
++            const QString pattern = table->item(row, 2)->text();
++            if (pattern.isEmpty() || ((type == u"regex") && !QRegularExpression(pattern).isValid()))
++            {
++                table->setCurrentCell(row, 2);
++                return invalid(table, tr("Enter a valid pattern in row %1.").arg(row + 1));
++            }
++            (table == m_peerIDs ? peerIDs : clients).append(QJsonObject {
++                {u"enabled"_s, table->item(row, 0)->checkState() == Qt::Checked},
++                {u"matchType"_s, type}, {u"pattern"_s, pattern}, {u"comment"_s, table->item(row, 3)->text()}});
++        }
++    }
++    const QStringList urls = lines(m_urls);
++    for (const auto &url : urls)
++    {
++        if (!Net::DownloadManager::hasSupportedScheme(url))
++            return invalid(m_urls, tr("Invalid subscription URL."));
++    }
++    const QStringList ips = lines(m_ips);
++    for (const auto &ip : ips)
++    {
++        if (QHostAddress(ip).isNull())
++            return invalid(m_ips, tr("Invalid IP address."));
++    }
++
++    auto *session = BitTorrent::Session::instance();
++    session->setAntiLeechIgnorePrivateTorrents(m_private->isChecked());
++    session->setAntiLeechBanUnknownPeers(m_unknown->isChecked());
++    session->setAntiLeechPeerIdRules(peerIDs);
++    session->setAntiLeechClientNameRules(clients);
++    session->setAntiLeechIPUpdateIntervalMinutes(m_interval->value());
++    session->setAntiLeechIPSubscriptions(urls);
++    session->setAntiLeechShadowBannedIPs(ips);
++    session->setAntiLeechShadowBanEnabled(m_shadow->isChecked());
++    m_dirty = false;
++    updateStatus();
++    return true;
++}
+diff --git a/src/gui/shieldsettings.h b/src/gui/shieldsettings.h
+new file mode 100644
+index 0000000..08fb355
+--- /dev/null
++++ b/src/gui/shieldsettings.h
+@@ -0,0 +1,69 @@
++/*
++ * Bittorrent Client using Qt and libtorrent.
++ * Copyright (C) 2026  qBittorrent-ShieldEdition Contributors
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
++ *
++ * In addition, as a special exception, the copyright holders give permission to
++ * link this program with the OpenSSL project's "OpenSSL" library (or with
++ * modified versions of it that use the same license as the "OpenSSL" library),
++ * and distribute the linked executables. You must obey the GNU General Public
++ * License in all respects for all of the code used other than "OpenSSL".  If you
++ * modify file(s), you may extend this exception to your version of the file(s),
++ * but you are not obligated to do so. If you do not wish to do so, delete this
++ * exception statement from your version.
++ */
++
++#pragma once
++
++#include <QWidget>
++
++class QCheckBox;
++class QJsonArray;
++class QJsonObject;
++class QLabel;
++class QPlainTextEdit;
++class QSpinBox;
++class QTableWidget;
++class QTabWidget;
++
++class ShieldSettings final : public QWidget
++{
++    Q_OBJECT
++
++public:
++    explicit ShieldSettings(QWidget *parent);
++    bool apply();
++
++signals:
++    void settingsChanged();
++
++private:
++    QTableWidget *addRulesPage(const QString &title, const QJsonArray &rules);
++    void addRule(QTableWidget *table, const QJsonObject &rule);
++    void updateStatus();
++
++    bool m_dirty = false;
++    QTabWidget *m_tabs;
++    QTableWidget *m_peerIDs;
++    QTableWidget *m_clients;
++    QCheckBox *m_private;
++    QCheckBox *m_unknown;
++    QCheckBox *m_shadow;
++    QPlainTextEdit *m_ips;
++    QPlainTextEdit *m_urls;
++    QSpinBox *m_interval;
++    QLabel *m_status;
++};
+diff --git a/src/lang/qbittorrent_zh_CN.ts b/src/lang/qbittorrent_zh_CN.ts
+index c2f7162..d2fe8fa 100644
+--- a/src/lang/qbittorrent_zh_CN.ts
++++ b/src/lang/qbittorrent_zh_CN.ts
+@@ -1,6 +1,135 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <!DOCTYPE TS>
+ <TS version="2.1" language="zh">
++<context>
++    <name>ShieldSettings</name>
++    <message>
++        <source>Anti-Leech</source>
++        <translation>反吸血</translation>
++    </message>
++    <message>
++        <source>Ignore private torrents</source>
++        <translation>忽略私有种子</translation>
++    </message>
++    <message>
++        <source>Ban unknown peers</source>
++        <translation>封禁未知用户</translation>
++    </message>
++    <message>
++        <source>Peer ID</source>
++        <translation>Peer ID</translation>
++    </message>
++    <message>
++        <source>Client name</source>
++        <translation>客户端名称</translation>
++    </message>
++    <message>
++        <source>IP subscriptions</source>
++        <translation>IP 订阅</translation>
++    </message>
++    <message>
++        <source>Subscription URLs (one per line)</source>
++        <translation>订阅地址（每行一个）</translation>
++    </message>
++    <message>
++        <source>Update interval (minutes)</source>
++        <translation>更新间隔（分钟）</translation>
++    </message>
++    <message>
++        <source>Disabled</source>
++        <translation>禁用</translation>
++    </message>
++    <message>
++        <source>Refresh saved subscriptions</source>
++        <translation>立即刷新已保存的订阅</translation>
++    </message>
++    <message>
++        <source>Shadow Ban</source>
++        <translation>影子封禁</translation>
++    </message>
++    <message>
++        <source>Enable Shadow Ban</source>
++        <translation>启用影子封禁</translation>
++    </message>
++    <message>
++        <source>IP addresses (one per line)</source>
++        <translation>IP 地址（每行一个）</translation>
++    </message>
++    <message>
++        <source>Enabled</source>
++        <translation>启用</translation>
++    </message>
++    <message>
++        <source>Match</source>
++        <translation>匹配方式</translation>
++    </message>
++    <message>
++        <source>Pattern</source>
++        <translation>匹配内容</translation>
++    </message>
++    <message>
++        <source>Comment</source>
++        <translation>备注</translation>
++    </message>
++    <message>
++        <source>Add rule</source>
++        <translation>添加规则</translation>
++    </message>
++    <message>
++        <source>Remove rule</source>
++        <translation>删除规则</translation>
++    </message>
++    <message>
++        <source>Starts with</source>
++        <translation>开头是</translation>
++    </message>
++    <message>
++        <source>Ends with</source>
++        <translation>结尾是</translation>
++    </message>
++    <message>
++        <source>Contains</source>
++        <translation>包含</translation>
++    </message>
++    <message>
++        <source>Equals</source>
++        <translation>等于</translation>
++    </message>
++    <message>
++        <source>Regular expression</source>
++        <translation>正则表达式</translation>
++    </message>
++    <message>
++        <source>Updating</source>
++        <translation>更新中</translation>
++    </message>
++    <message>
++        <source>Idle</source>
++        <translation>空闲</translation>
++    </message>
++    <message>
++        <source>Never</source>
++        <translation>从未更新</translation>
++    </message>
++    <message>
++        <source>Enter a valid pattern in row %1.</source>
++        <translation>请在第 %1 行输入有效的匹配内容。</translation>
++    </message>
++    <message>
++        <source>Invalid subscription URL.</source>
++        <translation>订阅地址无效。</translation>
++    </message>
++    <message>
++        <source>Invalid IP address.</source>
++        <translation>IP 地址无效。</translation>
++    </message>
++    <message>
++        <source>Rejected peers: %1    IP ranges: %2    %3
++Last update: %4</source>
++        <translation>已拒绝的用户数：%1    IP 范围：%2    %3
++上次更新：%4</translation>
++    </message>
++</context>
+ <context>
+     <name>APIController</name>
+     <message>
+@@ -8471,6 +8600,34 @@ Check the Execution Log for errors.</source>
+ </context>
+ <context>
+     <name>PeerListWidget</name>
++    <message>
++        <source>Details</source>
++        <translation>详情</translation>
++    </message>
++    <message>
++        <source>Email</source>
++        <translation>邮箱</translation>
++    </message>
++    <message>
++        <source>Social name</source>
++        <translation>社交名称</translation>
++    </message>
++    <message>
++        <source>Extensions</source>
++        <translation>扩展信息</translation>
++    </message>
++    <message>
++        <source>Peer extension details - %1</source>
++        <translation>节点扩展信息详情 - %1</translation>
++    </message>
++    <message>
++        <source>Double-click to view extension details</source>
++        <translation>双击查看扩展信息详情</translation>
++    </message>
++    <message>
++        <source>Details (%1)</source>
++        <translation>详情（%1）</translation>
++    </message>
+     <message>
+         <location filename="../gui/properties/peerlistwidget.cpp" line="114"/>
+         <source>Country/Region</source>
