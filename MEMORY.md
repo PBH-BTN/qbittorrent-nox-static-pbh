@@ -21,12 +21,18 @@
 ## 关键技术决策
 - **桌面版打包**：`gui_build.yml` 调度 Windows x86_64、Linux 与 macOS 双架构工作流。使用 `shield.bash init` 在独立目录生成源码包，按 `gui_dependencies.json` 锁定上游提交。配置与原生 Qt 功能边界见 `gui_build.md` 和 `NOTE.md`。GUI 启动测试必须配置临时 WebUI 密码，单独设置本机免认证不足以启动服务。
 - **需求与规范目录**：需求目标、协议规范统一归档在 `specs/`（`specs/goal.md`、`specs/private-protocol.md`），避免与上游 `docs/` Astro 站点混淆。
-- **现场补丁工作流**：`./shield.bash checkout [版本]` 将完整源码工作区 `.work/qbittorrent-<版本>` 暴露为根目录同名链接，复用已有开发现场。源码中正常提交后用 `git rebuild-patches` 导出，根仓库只提交补丁（`patches/shield/common/` 下 11 个），详见 `SHIELD.md`。别名配置在项目的上游镜像，不改全局 Git 配置。两个上游驱动脚本除 `qbt_legacy_mode` 默认值（`no` vs `yes`）外保持一致。
+- **现场补丁工作流**：`./shield.bash checkout [版本]` 将完整源码工作区 `.work/qbittorrent-<版本>` 暴露为根目录同名链接，复用已有开发现场。源码中正常提交后用 `git rebuild-patches` 导出，根仓库只提交补丁（`patches/shield/common/` 下 14 个），详见 `SHIELD.md`。别名配置在项目的上游镜像，不改全局 Git 配置。两个上游驱动脚本除 `qbt_legacy_mode` 默认值（`no` vs `yes`）外保持一致。
 - **插件化边界**：Peer 过滤、BEP-10 原始 `v` 捕获、私有种子 `(PTMode)` 后缀、未知 Peer 拒绝与 Shadow Ban 均通过内置 `lt::torrent_plugin` / `lt::peer_plugin`（`NativeTorrentExtension`）实现，不修改 libtorrent 源码，不新建动态插件框架。
 - **私有种子豁免与计数原则**：`shield_ignore_private_torrents`（默认 `true`）统一约束规则、IP 订阅、未知 Peer 拒绝与 Shadow Ban；现有全局/手动封禁保持上游逻辑。统计只记录拒绝总数（及按种子计数），不保存被拒 Peer 历史列表。
 - **后端 API 契约**：`/api/v2/app/preferences` 与 `setPreferences` 读写经校验的 `shield_*` 配置（规则含 `matchType`、`pattern`、`enabled` 及可选 `comment`；非法规则返回 HTTP 400）。`/api/v2/sync/torrentPeers` 额外返回 `ext_raw_peer_id_client`、`ext_raw_peer_name_client`（原始字节 Base64）与 `ext_peer_info`（含数字 `flags` 位集）。
 - **构建与打包一致性**：`scripts/build-static.bash` 与 `packaging/package-{deb,spk,fpk,docker,all}.bash` 供本地手动与 `.github/workflows/shield-build.yml` 共用（`scripts/ci-matrix.py` 生成 56 组构建矩阵并按平台支持矩阵分发格式）。FPK 固定使用官方 `fnpack` `1.3.4`（已核验 SHA-256），默认生成未签名本地调试包，正式签名需配合 `--fpk-sign`。
 - **当前交付边界**：WebUI 反吸血选项卡（`0009`）与 `ph_socialext` 后端/WebUI（`0010`–`0011`）已完成并通过 Code Review 与双 LT 调试构建实测；`dist/` 中的 x86_64 静态交付物仍为 8 补丁基线，待按需重编静态产物并提交根仓库。
+
+## AutoSTUN 与原生 GUI 增量
+
+- `specs/autostun.md` 记录设计。基于 `master` 合并后的 15 个补丁重放并扩展为 19 个共享补丁：`0016`（STUN、HTTP 保活、映射策略）、`0017`（配置和状态 API）、`0018`（WebUI 和简体中文，选项卡位于反吸血之后）、`0019`（原生 Qt 设置页 `AutoStunSettings` 与简体中文翻译）。
+- LT 的改动独立于反吸血插件。`patches/libtorrent/{1.2.20,2.0.16}/autostun.patch` 为每个 IPv4 监听接口提供网络线程回调和宣告选择。`scripts/gui_build.py` 会在编译 libtorrent 前自动应用对应版本的 `patches/libtorrent/<版本>/*.patch`。
+- `5.3.1` 与 `5.3.0` 均通过全部 19 个补丁重放检查（`shield.bash check-patches`）；`1.2.20` 与 `2.0.16` 锁定提交均通过 `autostun.patch` 应用检查。受限于当前本地沙箱仅提供 Qt 6.4.2，尚未在 Qt 6.8+ 环境实际编译运行 19 补丁原生桌面版与实机界面交互，待 CI / 原生桌面构建验收后再合并 PR #2。
 
 ## 桌面版与 PR #1
 - 共享补丁 `0011` 的中文翻译已改用两个版本共有的上下文。两版干净源码均可直接应用 14 个补丁，不再依赖预先检出另一版本。补丁 `0012` 统一显示名称，保留配置目录、程序文件名和 WebAPI 版本格式。`0013` 按订阅来源保留缓存并同步匿名模式与扩展发送，`0014` 在 Qt 选项和用户列表复用 Session 和 PeerInfo。
@@ -66,5 +72,5 @@
 ## 待办事项
 - [x] 恢复并完成 WebUI 反吸血选项卡（`src/webui/www`，补丁 `0009`）。
 - [x] 完成 `specs/private-protocol.md`（`ph_socialext` 后端插件/WebAPI `0010` 与 WebUI Peer 列/详情模态框 `0011`）及 Code Review 修复。
-- [ ] 重编包含全部 11 个补丁的 x86_64 双 LT 静态 `dist/` 产物并整理根仓库 `git commit`。
+- [ ] 重编包含全部 14 个补丁的 x86_64 双 LT 静态 `dist/` 产物并整理根仓库 `git commit`。
 - [ ] 按需在 CI/本地扩展其余架构构建，并推进真实 NAS 环境、可信 FPK 签名与 systemd 实机验证。

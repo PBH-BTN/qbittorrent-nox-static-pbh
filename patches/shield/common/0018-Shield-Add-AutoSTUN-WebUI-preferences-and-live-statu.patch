@@ -1,0 +1,354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Sun, 20 Dec 2026 06:37:22 +0800
+Subject: [PATCH] Shield: Add AutoSTUN WebUI preferences and live status
+
+---
+ src/webui/www/private/css/style.css           |  13 ++
+ src/webui/www/private/views/preferences.html  | 147 ++++++++++++++++++
+ .../www/private/views/preferencesToolbar.html |   6 +
+ src/webui/www/translations/webui_zh_CN.ts     | 104 +++++++++++++
+ 4 files changed, 270 insertions(+)
+
+diff --git a/src/webui/www/private/css/style.css b/src/webui/www/private/css/style.css
+index e470c29..a55e66d 100644
+--- a/src/webui/www/private/css/style.css
++++ b/src/webui/www/private/css/style.css
+@@ -922,6 +922,19 @@ td.statusBarSeparator {
+ }
+ 
+ /* Anti-Leech tab */
++#AutoStunTab .stunServers {
++    display: block;
++    box-sizing: border-box;
++    width: 100%;
++    margin: 4px 0 12px;
++    resize: vertical;
++}
++
++#stunStatus {
++    white-space: pre-wrap;
++    overflow-wrap: anywhere;
++}
++
+ #AntiLeechTab .shieldRulesTable,
+ #AntiLeechTab .shieldSubscriptionsTable {
+     border-collapse: collapse;
+diff --git a/src/webui/www/private/views/preferences.html b/src/webui/www/private/views/preferences.html
+index 87e7c93..b727fbd 100644
+--- a/src/webui/www/private/views/preferences.html
++++ b/src/webui/www/private/views/preferences.html
+@@ -961,6 +961,53 @@ QBT_TR((best choice if supported))QBT_TR[CONTEXT=OptionsDialog] QBT_TR(Default p
+     </fieldset>
+ </div>
+ 
++<div id="AutoStunTab" class="PrefTab invisible">
++    <fieldset class="settings">
++        <legend>AutoSTUN</legend>
++        <label><input type="checkbox" id="stun_enabled"> QBT_TR(Enable IPv4 NAT traversal)QBT_TR[CONTEXT=OptionsDialog]</label>
++        <p>QBT_TR(Probes contact the servers below directly. Proxy and anonymous modes suspend probing. I2P is excluded.)QBT_TR[CONTEXT=OptionsDialog]</p>
++        <label for="stun_strategy">QBT_TR(Announce preference)QBT_TR[CONTEXT=OptionsDialog]</label>
++        <select id="stun_strategy">
++            <option value="auto">QBT_TR(Automatic — Tracker prefers TCP, DHT prefers uTP)QBT_TR[CONTEXT=OptionsDialog]</option>
++            <option value="tcp">TCP</option>
++            <option value="utp">uTP</option>
++        </select>
++    </fieldset>
++    <fieldset class="settings">
++        <legend>QBT_TR(Mapping status)QBT_TR[CONTEXT=OptionsDialog]</legend>
++        <pre id="stunStatus" aria-live="polite"></pre>
++        <p>QBT_TR(A mapping does not confirm inbound connectivity. Different TCP and UDP ports can limit peer connectivity.)QBT_TR[CONTEXT=OptionsDialog]</p>
++        <button type="button" id="stunRefresh">QBT_TR(Probe saved servers now)QBT_TR[CONTEXT=OptionsDialog]</button>
++    </fieldset>
++    <fieldset class="settings">
++        <legend>QBT_TR(Servers — one host:port per line)QBT_TR[CONTEXT=OptionsDialog]</legend>
++        <label for="stun_tcp_servers">TCP STUN</label>
++        <textarea id="stun_tcp_servers" rows="3" spellcheck="false" class="stunServers"></textarea>
++        <label for="stun_udp_servers">UDP STUN</label>
++        <textarea id="stun_udp_servers" rows="3" spellcheck="false" class="stunServers"></textarea>
++        <label for="stun_tcp_keepalive_servers">QBT_TR(TCP keepalive — HTTP/1.1 HEAD)QBT_TR[CONTEXT=OptionsDialog]</label>
++        <textarea id="stun_tcp_keepalive_servers" rows="3" spellcheck="false" class="stunServers"></textarea>
++        <label for="stun_udp_keepalive_servers">QBT_TR(UDP keepalive — STUN Binding)QBT_TR[CONTEXT=OptionsDialog]</label>
++        <textarea id="stun_udp_keepalive_servers" rows="3" spellcheck="false" class="stunServers"></textarea>
++        <button type="button" id="stunDefaults">QBT_TR(Restore default servers)QBT_TR[CONTEXT=OptionsDialog]</button>
++    </fieldset>
++    <fieldset class="settings">
++        <legend>QBT_TR(Intervals in seconds)QBT_TR[CONTEXT=OptionsDialog]</legend>
++        <div class="formRow">
++            <label for="stun_tcp_keepalive_interval">QBT_TR(TCP keepalive)QBT_TR[CONTEXT=OptionsDialog]</label>
++            <input id="stun_tcp_keepalive_interval" type="number" min="5" max="3600" required>
++        </div>
++        <div class="formRow">
++            <label for="stun_udp_keepalive_interval">QBT_TR(UDP keepalive)QBT_TR[CONTEXT=OptionsDialog]</label>
++            <input id="stun_udp_keepalive_interval" type="number" min="5" max="3600" required>
++        </div>
++        <div class="formRow">
++            <label for="stun_refresh_interval">QBT_TR(STUN refresh)QBT_TR[CONTEXT=OptionsDialog]</label>
++            <input id="stun_refresh_interval" type="number" min="5" max="3600" required>
++        </div>
++    </fieldset>
++</div>
++
+ <div id="AntiLeechTab" class="PrefTab invisible">
+     <fieldset class="settings">
+         <legend>QBT_TR(General)QBT_TR[CONTEXT=OptionsDialog]</legend>
+@@ -2473,6 +2520,66 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+             document.getElementById("addTrackersURL").disabled = !isAddTrackersFromURLEnabled;
+         };
+ 
++        const stunTab = document.getElementById("AutoStunTab");
++        const stunStatus = document.getElementById("stunStatus");
++        const stunRefresh = document.getElementById("stunRefresh");
++        const stunStates = {
++            mapped: "QBT_TR(Mapped)QBT_TR[CONTEXT=OptionsDialog]",
++            probing: "QBT_TR(Probing)QBT_TR[CONTEXT=OptionsDialog]",
++            disabled: "QBT_TR(Off)QBT_TR[CONTEXT=OptionsDialog]",
++            unstable: "QBT_TR(Unstable)QBT_TR[CONTEXT=OptionsDialog]",
++            retrying: "QBT_TR(Retrying)QBT_TR[CONTEXT=OptionsDialog]",
++            alive: "QBT_TR(Alive)QBT_TR[CONTEXT=OptionsDialog]",
++            expired: "QBT_TR(Expired)QBT_TR[CONTEXT=OptionsDialog]"
++        };
++        const readStunStatus = async () => {
++            if (!stunTab.isConnected)
++                return;
++            try {
++                if (stunTab.classList.contains("invisible"))
++                    return;
++                const result = await fetch("api/v2/shield/autoStunStatus", { cache: "no-store" });
++                if (!result.ok)
++                    throw new Error(result.status);
++                const status = await result.json();
++                const lines = [];
++                for (const [address, row] of Object.entries(status.listeners)) {
++                    lines.push(address);
++                    for (const protocol of ["tcp", "udp"]) {
++                        const channel = row[protocol];
++                        const endpoint = channel.external_port ? (channel.external_ip + ":" + channel.external_port) : "—";
++                        lines.push(protocol.toUpperCase() + "  " + (stunStates[channel.state] ?? "—") + "  " + endpoint);
++                    }
++                    lines.push("HTTP  " + (stunStates[row.http.state] ?? "—"));
++                    lines.push("Tracker  " + (row.tracker_port || "—") + "    DHT announce  " + (row.dht_port || "—") + "    uTP  " + (row.utp_port || "—"));
++                }
++                stunStatus.textContent = !status.supported ? "QBT_TR(Requires patched libtorrent)QBT_TR[CONTEXT=OptionsDialog]" : !status.enabled ? stunStates.disabled
++                    : (lines.join("\n") || "QBT_TR(Waiting for an eligible IPv4 listener)QBT_TR[CONTEXT=OptionsDialog]");
++            }
++            catch (error) {
++                stunStatus.textContent = String(error);
++            }
++            finally {
++                window.setTimeout(readStunStatus, 3000);
++            }
++        };
++        readStunStatus();
++        stunRefresh.addEventListener("click", async () => {
++            stunRefresh.disabled = true;
++            try {
++                const result = await fetch("api/v2/shield/autoStunRefresh", { method: "POST" });
++                if (!result.ok)
++                    throw new Error(await result.text());
++                stunStatus.textContent = stunStates.probing;
++            }
++            catch (error) {
++                stunStatus.textContent = String(error);
++            }
++            finally {
++                window.setTimeout(() => { stunRefresh.disabled = false; }, 5000);
++            }
++        });
++
+         // Anti-Leech tab
+         const shieldMatchTypes = [
+             ["startswith", "QBT_TR(Starts with)QBT_TR[CONTEXT=OptionsDialog]"],
+@@ -3131,6 +3238,22 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+                     updateAddTrackersEnabled();
+                     updateAddTrackersFromURLEnabled();
+ 
++                    const defaults = pref.shield_autostun_defaults;
++                    for (const key of Object.keys(defaults)) {
++                        const field = document.getElementById("stun_" + key);
++                        const value = pref["shield_autostun_" + key];
++                        if (field.type === "checkbox")
++                            field.checked = value;
++                        else
++                            field.value = Array.isArray(value) ? value.join("\n") : value;
++                    }
++                    document.getElementById("stunDefaults").onclick = () => {
++                        for (const [key, value] of Object.entries(defaults)) {
++                            if (Array.isArray(value))
++                                document.getElementById("stun_" + key).value = value.join("\n");
++                        }
++                    };
++
+                     // Anti-Leech tab
+                     document.getElementById("shieldIgnorePrivateTorrents").checked = (pref.shield_ignore_private_torrents ?? true);
+                     document.getElementById("shieldBanUnknownPeers").checked = (pref.shield_ban_unknown_peers ?? false);
+@@ -3623,6 +3746,30 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+             settings["add_trackers_from_url_enabled"] = document.getElementById("addTrackersFromURLCheckbox").checked;
+             settings["add_trackers_url"] = document.getElementById("addTrackersURL").value;
+ 
++            for (const field of stunTab.querySelectorAll("[id^='stun_']")) {
++                const key = "shield_autostun_" + field.id.slice(5);
++                if (field.type === "checkbox")
++                    settings[key] = field.checked;
++                else if (field.type === "textarea") {
++                    const list = field.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
++                    if (!list.length || (list.length > 16) || list.some(item => !/^[a-z0-9][a-z0-9.-]*:\d{1,5}$/i.test(item)
++                        || !Number(item.split(":")[1]) || (Number(item.split(":")[1]) > 65535))) {
++                        alert("QBT_TR(Enter 1 to 16 AutoSTUN servers per list using host:port.)QBT_TR[CONTEXT=OptionsDialog]");
++                        return;
++                    }
++                    settings[key] = list;
++                }
++                else if (field.type === "number") {
++                    if (!field.checkValidity()) {
++                        alert("QBT_TR(AutoSTUN intervals must be between 5 and 3600 seconds.)QBT_TR[CONTEXT=OptionsDialog]");
++                        return;
++                    }
++                    settings[key] = field.valueAsNumber;
++                }
++                else
++                    settings[key] = field.value;
++            }
++
+             // Anti-Leech tab
+             settings["shield_ignore_private_torrents"] = document.getElementById("shieldIgnorePrivateTorrents").checked;
+             settings["shield_ban_unknown_peers"] = document.getElementById("shieldBanUnknownPeers").checked;
+diff --git a/src/webui/www/private/views/preferencesToolbar.html b/src/webui/www/private/views/preferencesToolbar.html
+index 3981454..436c6d2 100644
+--- a/src/webui/www/private/views/preferencesToolbar.html
++++ b/src/webui/www/private/views/preferencesToolbar.html
+@@ -28,6 +28,9 @@
+         <li id="PrefAntiLeechLink">
+             <a><img alt="QBT_TR(Anti-Leech)QBT_TR[CONTEXT=OptionsDialog]" src="images/preferences-antileech.svg" width="16" height="16">QBT_TR(Anti-Leech)QBT_TR[CONTEXT=OptionsDialog]</a>
+         </li>
++        <li id="PrefAutoStunLink">
++            <a><img alt="" src="images/network-connect.svg" width="16" height="16">AutoSTUN</a>
++        </li>
+     </menu>
+     <div class="clear"></div>
+ </div>
+@@ -61,6 +64,9 @@
+         document.getElementById("PrefAntiLeechLink").addEventListener("click", (e) => {
+             showTab(document.getElementById("AntiLeechTab"));
+         });
++        document.getElementById("PrefAutoStunLink").addEventListener("click", () => {
++            showTab(document.getElementById("AutoStunTab"));
++        });
+         document.getElementById("PrefRSSLink").addEventListener("click", (e) => {
+             showTab(document.getElementById("RSSTab"));
+         });
+diff --git a/src/webui/www/translations/webui_zh_CN.ts b/src/webui/www/translations/webui_zh_CN.ts
+index c2dd28e..3653421 100644
+--- a/src/webui/www/translations/webui_zh_CN.ts
++++ b/src/webui/www/translations/webui_zh_CN.ts
+@@ -1077,6 +1077,110 @@ The piece hash will be checked when it is requested for the first time by a peer
+         <source>Shadow Ban</source>
+         <translation>Shadow Ban</translation>
+     </message>
++    <message>
++        <source>Enable IPv4 NAT traversal</source>
++        <translation>启用 IPv4 NAT 打洞</translation>
++    </message>
++    <message>
++        <source>Probes contact the servers below directly. Proxy and anonymous modes suspend probing. I2P is excluded.</source>
++        <translation>探测会直接访问下方服务器。代理和匿名模式下暂停探测，I2P 不参与打洞。</translation>
++    </message>
++    <message>
++        <source>Announce preference</source>
++        <translation>宣告优先级</translation>
++    </message>
++    <message>
++        <source>Automatic — Tracker prefers TCP, DHT prefers uTP</source>
++        <translation>自动 — Tracker 优先 TCP，DHT 优先 uTP</translation>
++    </message>
++    <message>
++        <source>Mapping status</source>
++        <translation>映射状态</translation>
++    </message>
++    <message>
++        <source>A mapping does not confirm inbound connectivity. Different TCP and UDP ports can limit peer connectivity.</source>
++        <translation>发现映射不代表已验证入站。TCP 和 UDP 端口不同时，部分 Peer 可能无法连接。</translation>
++    </message>
++    <message>
++        <source>Probe saved servers now</source>
++        <translation>立即探测已保存的服务器</translation>
++    </message>
++    <message>
++        <source>Servers — one host:port per line</source>
++        <translation>服务器 — 每行一个 主机名:端口</translation>
++    </message>
++    <message>
++        <source>TCP keepalive — HTTP/1.1 HEAD</source>
++        <translation>TCP 保活 — HTTP/1.1 HEAD</translation>
++    </message>
++    <message>
++        <source>UDP keepalive — STUN Binding</source>
++        <translation>UDP 保活 — STUN Binding</translation>
++    </message>
++    <message>
++        <source>Restore default servers</source>
++        <translation>恢复默认服务器</translation>
++    </message>
++    <message>
++        <source>Intervals in seconds</source>
++        <translation>间隔（秒）</translation>
++    </message>
++    <message>
++        <source>TCP keepalive</source>
++        <translation>TCP 保活</translation>
++    </message>
++    <message>
++        <source>UDP keepalive</source>
++        <translation>UDP 保活</translation>
++    </message>
++    <message>
++        <source>STUN refresh</source>
++        <translation>STUN 重新探测</translation>
++    </message>
++    <message>
++        <source>Mapped</source>
++        <translation>映射有效</translation>
++    </message>
++    <message>
++        <source>Probing</source>
++        <translation>正在探测</translation>
++    </message>
++    <message>
++        <source>Off</source>
++        <translation>已关闭</translation>
++    </message>
++    <message>
++        <source>Unstable</source>
++        <translation>映射不稳定</translation>
++    </message>
++    <message>
++        <source>Retrying</source>
++        <translation>等待重试</translation>
++    </message>
++    <message>
++        <source>Alive</source>
++        <translation>保活成功</translation>
++    </message>
++    <message>
++        <source>Expired</source>
++        <translation>已过期</translation>
++    </message>
++    <message>
++        <source>Requires patched libtorrent</source>
++        <translation>需要带 AutoSTUN 补丁的 libtorrent</translation>
++    </message>
++    <message>
++        <source>Waiting for an eligible IPv4 listener</source>
++        <translation>等待可用的 IPv4 监听接口</translation>
++    </message>
++    <message>
++        <source>Enter 1 to 16 AutoSTUN servers per list using host:port.</source>
++        <translation>请为每个 AutoSTUN 列表填写 1 至 16 个服务器，格式为 主机名:端口。</translation>
++    </message>
++    <message>
++        <source>AutoSTUN intervals must be between 5 and 3600 seconds.</source>
++        <translation>AutoSTUN 间隔必须为 5 至 3600 秒的整数。</translation>
++    </message>
+     <message>
+         <source>Enable Shadow Ban</source>
+         <translation>启用 Shadow Ban</translation>
