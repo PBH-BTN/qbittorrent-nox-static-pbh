@@ -48,7 +48,7 @@ jobs:
         if: inputs.use_cache
         with:
           path: .work/deps
-          key: gui_${{ fromJSON(inputs.job).runner }}_${{ env.LT }}_${{ hashFiles('gui_dependencies.json', 'scripts/gui_build.py', '.github/workflows/gui_macos.yml') }}
+          key: gui_${{ fromJSON(inputs.job).runner }}_${{ env.LT }}_${{ hashFiles('gui_dependencies.json', 'patches/libtorrent/*/*.patch', 'scripts/gui_build.py', '.github/workflows/gui_macos.yml') }}
       - name: Compile GUI
         run: |
           python3 scripts/gui_build.py "$VERSION" "$LT" "$ARCH"

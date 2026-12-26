@@ -65,8 +65,14 @@ Session\InterfaceAddress=127.0.0.1
 				raise RuntimeError("Unexpected WebUI branding")
 		key = "shield_ignore_private_torrents"
 		target = not prefs[key]
-		request("setPreferences", json=json.dumps({key: target}))
-		if json.loads(request("preferences"))[key] is not target:
+		with client.open(f"http://127.0.0.1:{port}/api/v2/shield/autoStunStatus", timeout=4) as response:
+			status = json.load(response)
+		if not status["supported"] or status["enabled"]:
+			raise RuntimeError("Expected a patched libtorrent and AutoSTUN disabled by default")
+		strategy = "shield_autostun_strategy"
+		request("setPreferences", json=json.dumps({key: target, strategy: "utp"}))
+		saved = json.loads(request("preferences"))
+		if saved[key] is not target or saved[strategy] != "utp":
 			raise RuntimeError("Shield preference did not persist")
 		print("GUI and Shield WebUI OK", request("version"))
 		request("shutdown", unused="1")

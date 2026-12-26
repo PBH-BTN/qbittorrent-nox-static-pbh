@@ -28,6 +28,11 @@
 - **构建与打包一致性**：`scripts/build-static.bash` 与 `packaging/package-{deb,spk,fpk,docker,all}.bash` 供本地手动与 `.github/workflows/shield-build.yml` 共用（`scripts/ci-matrix.py` 生成 56 组构建矩阵并按平台支持矩阵分发格式）。FPK 固定使用官方 `fnpack` `1.3.4`（已核验 SHA-256），默认生成未签名本地调试包，正式签名需配合 `--fpk-sign`。
 - **当前交付边界**：WebUI 反吸血选项卡（`0009`）与 `ph_socialext` 后端/WebUI（`0010`–`0011`）已完成并通过 Code Review 与双 LT 调试构建实测；`dist/` 中的 x86_64 静态交付物仍为 8 补丁基线，待按需重编静态产物并提交根仓库。
 
+## AutoSTUN 桌面同步与构建缓存
+
+- 合入 PR #2 后，补丁 `0020` 让 Qt 和 WebUI 仅覆盖各自编辑过的 AutoSTUN 字段。GUI 依赖缓存键纳入 libtorrent 补丁，打包冒烟测试增加支持状态、默认关闭和策略回读检查。
+- 5.3.1、5.3.0 均通过 20 个补丁重放，Qt 6.8.2 下原生设置页通过语法检查。完整桌面构建和新增打包冒烟测试仍待验证。
+
 ## AutoSTUN 与原生 GUI 增量
 
 - `specs/autostun.md` 记录设计。基于 `master` 合并后的 15 个补丁重放并扩展为 19 个共享补丁：`0016`（STUN、HTTP 保活、映射策略）、`0017`（配置和状态 API）、`0018`（WebUI 和简体中文，选项卡位于反吸血之后）、`0019`（原生 Qt 设置页 `AutoStunSettings` 与简体中文翻译）。

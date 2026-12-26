@@ -10,6 +10,7 @@ on:
       - "shield.bash"
       - "shield-versions"
       - "patches/shield/**"
+      - "patches/libtorrent/*/*.patch"
   workflow_dispatch:
     inputs:
       version:

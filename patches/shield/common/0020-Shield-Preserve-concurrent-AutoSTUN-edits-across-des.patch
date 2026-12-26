@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Sun, 27 Dec 2026 07:56:56 +0800
+Subject: [PATCH] Shield: Preserve concurrent AutoSTUN edits across desktop and
+ WebUI
+
+---
+ src/gui/autostunsettings.cpp                 | 64 ++++++++++++++------
+ src/gui/autostunsettings.h                   |  3 +
+ src/webui/www/private/views/preferences.html |  6 ++
+ 3 files changed, 54 insertions(+), 19 deletions(-)
+
+diff --git a/src/gui/autostunsettings.cpp b/src/gui/autostunsettings.cpp
+index 975088e..185b5a7 100644
+--- a/src/gui/autostunsettings.cpp
++++ b/src/gui/autostunsettings.cpp
+@@ -40,6 +40,7 @@
+ #include <QPlainTextEdit>
+ #include <QPushButton>
+ #include <QRegularExpression>
++#include <QSignalBlocker>
+ #include <QSpinBox>
+ #include <QStringList>
+ #include <QTabWidget>
+@@ -118,11 +119,8 @@ namespace
+ AutoStunSettings::AutoStunSettings(QWidget *parent)
+     : QWidget(parent)
+ {
+-    const QJsonObject cfg = AutoStun::config();
+-
+     auto *layout = new QVBoxLayout(this);
+     m_enabled = new QCheckBox(tr("Enable IPv4 NAT traversal"), this);
+-    m_enabled->setChecked(cfg.value(u"enabled").toBool(false));
+     layout->addWidget(m_enabled);
+ 
+     auto *notice = new QLabel(tr("Probes contact the servers below directly. Proxy and anonymous modes suspend probing. I2P is excluded."), this);
+@@ -142,8 +140,6 @@ AutoStunSettings::AutoStunSettings(QWidget *parent)
+     m_strategy->addItem(tr("Automatic — Tracker prefers TCP, DHT prefers uTP"), u"auto"_s);
+     m_strategy->addItem(u"TCP"_s, u"tcp"_s);
+     m_strategy->addItem(u"uTP"_s, u"utp"_s);
+-    const int strategyIndex = m_strategy->findData(cfg.value(u"strategy").toString(u"auto"_s));
+-    m_strategy->setCurrentIndex((strategyIndex >= 0) ? strategyIndex : 0);
+     strategyRow->addRow(tr("Announce preference"), m_strategy);
+     statusTabLayout->addLayout(strategyRow);
+ 
+@@ -170,19 +166,19 @@ AutoStunSettings::AutoStunSettings(QWidget *parent)
+     auto *serversLayout = new QVBoxLayout(m_serversTab);
+     serversLayout->addWidget(new QLabel(tr("Servers — one host:port per line"), m_serversTab));
+ 
+-    const auto addServerEditor = [this, serversLayout](const QString &label, const QJsonArray &values) -> QPlainTextEdit *
++    const auto addServerEditor = [this, serversLayout](const QString &label) -> QPlainTextEdit *
+     {
+         serversLayout->addWidget(new QLabel(label, m_serversTab));
+-        auto *editor = new QPlainTextEdit(joinLines(values), m_serversTab);
++        auto *editor = new QPlainTextEdit(m_serversTab);
+         editor->setLineWrapMode(QPlainTextEdit::NoWrap);
+         serversLayout->addWidget(editor);
+         return editor;
+     };
+ 
+-    m_tcpServers = addServerEditor(u"TCP STUN"_s, cfg.value(u"tcp_servers").toArray());
+-    m_udpServers = addServerEditor(u"UDP STUN"_s, cfg.value(u"udp_servers").toArray());
+-    m_tcpKeepaliveServers = addServerEditor(tr("TCP keepalive — HTTP/1.1 HEAD"), cfg.value(u"tcp_keepalive_servers").toArray());
+-    m_udpKeepaliveServers = addServerEditor(tr("UDP keepalive — STUN Binding"), cfg.value(u"udp_keepalive_servers").toArray());
++    m_tcpServers = addServerEditor(u"TCP STUN"_s);
++    m_udpServers = addServerEditor(u"UDP STUN"_s);
++    m_tcpKeepaliveServers = addServerEditor(tr("TCP keepalive — HTTP/1.1 HEAD"));
++    m_udpKeepaliveServers = addServerEditor(tr("UDP keepalive — STUN Binding"));
+ 
+     auto *defaultsRow = new QHBoxLayout;
+     auto *defaultsButton = new QPushButton(tr("Restore default servers"), m_serversTab);
+@@ -197,18 +193,17 @@ AutoStunSettings::AutoStunSettings(QWidget *parent)
+     auto *intervalsGroup = new QGroupBox(tr("Intervals in seconds"), intervalsTab);
+     auto *intervalsForm = new QFormLayout(intervalsGroup);
+ 
+-    const auto addIntervalSpin = [intervalsGroup, intervalsForm](const QString &label, const int value) -> QSpinBox *
++    const auto addIntervalSpin = [intervalsGroup, intervalsForm](const QString &label) -> QSpinBox *
+     {
+         auto *spin = new QSpinBox(intervalsGroup);
+         spin->setRange(5, 3600);
+-        spin->setValue(value);
+         intervalsForm->addRow(label, spin);
+         return spin;
+     };
+ 
+-    m_tcpKeepaliveInterval = addIntervalSpin(tr("TCP keepalive"), cfg.value(u"tcp_keepalive_interval").toInt(30));
+-    m_udpKeepaliveInterval = addIntervalSpin(tr("UDP keepalive"), cfg.value(u"udp_keepalive_interval").toInt(15));
+-    m_refreshInterval = addIntervalSpin(tr("STUN refresh"), cfg.value(u"refresh_interval").toInt(300));
++    m_tcpKeepaliveInterval = addIntervalSpin(tr("TCP keepalive"));
++    m_udpKeepaliveInterval = addIntervalSpin(tr("UDP keepalive"));
++    m_refreshInterval = addIntervalSpin(tr("STUN refresh"));
+     intervalsLayout->addWidget(intervalsGroup);
+     intervalsLayout->addStretch();
+ 
+@@ -224,6 +219,7 @@ AutoStunSettings::AutoStunSettings(QWidget *parent)
+         if (isVisible())
+             updateStatus();
+     });
++    load(AutoStun::config());
+     pollTimer->start(3000);
+     updateStatus();
+ 
+@@ -236,8 +232,30 @@ AutoStunSettings::AutoStunSettings(QWidget *parent)
+         connect(spin, &QSpinBox::valueChanged, this, &AutoStunSettings::settingsChanged);
+ }
+ 
++void AutoStunSettings::load(const QJsonObject &cfg)
++{
++    const QSignalBlocker blocker(this);
++    m_initial = cfg;
++    m_enabled->setChecked(cfg.value(u"enabled").toBool());
++    m_strategy->setCurrentIndex(m_strategy->findData(cfg.value(u"strategy").toString()));
++    m_tcpServers->setPlainText(joinLines(cfg.value(u"tcp_servers").toArray()));
++    m_udpServers->setPlainText(joinLines(cfg.value(u"udp_servers").toArray()));
++    m_tcpKeepaliveServers->setPlainText(joinLines(cfg.value(u"tcp_keepalive_servers").toArray()));
++    m_udpKeepaliveServers->setPlainText(joinLines(cfg.value(u"udp_keepalive_servers").toArray()));
++    m_tcpKeepaliveInterval->setValue(cfg.value(u"tcp_keepalive_interval").toInt());
++    m_udpKeepaliveInterval->setValue(cfg.value(u"udp_keepalive_interval").toInt());
++    m_refreshInterval->setValue(cfg.value(u"refresh_interval").toInt());
++    m_dirty = false;
++}
++
+ void AutoStunSettings::updateStatus()
+ {
++    if (!m_dirty)
++    {
++        const auto saved = AutoStun::config();
++        if (saved != m_initial)
++            load(saved);
++    }
+     const QJsonObject status = AutoStun::status();
+     QString text;
+     if (!status.value(u"supported").toBool())
+@@ -338,13 +356,21 @@ bool AutoStunSettings::apply()
+         return false;
+     }
+ 
+-    if (cfg != AutoStun::config())
++    // The WebUI can update other fields while this dialog is open.
++    const auto saved = AutoStun::config();
++    auto merged = saved;
++    for (auto it = cfg.constBegin(); it != cfg.constEnd(); ++it)
+     {
+-        AutoStun::save(cfg);
++        if (it.value() != m_initial.value(it.key()))
++            merged.insert(it.key(), it.value());
++    }
++    if (merged != saved)
++    {
++        AutoStun::save(merged);
+         BitTorrent::Session::instance()->refreshAutoStun();
+     }
+ 
+-    m_dirty = false;
++    load(merged);
+     updateStatus();
+     return true;
+ }
+diff --git a/src/gui/autostunsettings.h b/src/gui/autostunsettings.h
+index d1f4d8c..b93fa32 100644
+--- a/src/gui/autostunsettings.h
++++ b/src/gui/autostunsettings.h
+@@ -28,6 +28,7 @@
+ 
+ #pragma once
+ 
++#include <QJsonObject>
+ #include <QWidget>
+ 
+ class QCheckBox;
+@@ -50,10 +51,12 @@ signals:
+     void settingsChanged();
+ 
+ private:
++    void load(const QJsonObject &cfg);
+     void updateStatus();
+     void restoreDefaults();
+     void triggerRefresh();
+ 
++    QJsonObject m_initial;
+     bool m_dirty = false;
+     QTabWidget *m_tabs = nullptr;
+     QWidget *m_serversTab = nullptr;
+diff --git a/src/webui/www/private/views/preferences.html b/src/webui/www/private/views/preferences.html
+index b727fbd..1fc0459 100644
+--- a/src/webui/www/private/views/preferences.html
++++ b/src/webui/www/private/views/preferences.html
+@@ -2520,6 +2520,7 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+             document.getElementById("addTrackersURL").disabled = !isAddTrackersFromURLEnabled;
+         };
+ 
++        const initialStun = {};
+         const stunTab = document.getElementById("AutoStunTab");
+         const stunStatus = document.getElementById("stunStatus");
+         const stunRefresh = document.getElementById("stunRefresh");
+@@ -3242,6 +3243,7 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+                     for (const key of Object.keys(defaults)) {
+                         const field = document.getElementById("stun_" + key);
+                         const value = pref["shield_autostun_" + key];
++                        initialStun["shield_autostun_" + key] = value;
+                         if (field.type === "checkbox")
+                             field.checked = value;
+                         else
+@@ -3768,6 +3770,10 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+                 }
+                 else
+                     settings[key] = field.value;
++
++                // Preserve changes made in the desktop dialog since this page loaded.
++                if (JSON.stringify(settings[key]) === JSON.stringify(initialStun[key]))
++                    delete settings[key];
+             }
+ 
+             // Anti-Leech tab
