@@ -1,0 +1,671 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShieldEdition <shield@localhost>
+Date: Sun, 27 Dec 2026 05:13:20 +0800
+Subject: [PATCH] Shield: Initiate BiglyBT DHT hole punching for failed peers
+
+---
+ src/base/CMakeLists.txt                      |   1 +
+ src/base/bittorrent/autostun.cpp             |  64 +++-
+ src/base/bittorrent/biglybtpunch.h           | 347 +++++++++++++++++++
+ src/base/bittorrent/session.h                |   2 +
+ src/base/bittorrent/sessionimpl.cpp          |  15 +
+ src/base/bittorrent/sessionimpl.h            |   3 +
+ src/gui/advancedsettings.cpp                 |   6 +-
+ src/gui/advancedsettings.h                   |   1 +
+ src/webui/api/appcontroller.cpp              |   4 +
+ src/webui/www/private/views/preferences.html |  10 +
+ 10 files changed, 447 insertions(+), 6 deletions(-)
+ create mode 100644 src/base/bittorrent/biglybtpunch.h
+
+diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
+index 5197a6d..a87c943 100644
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -162,6 +162,7 @@ add_library(qbt_base STATIC
+     bittorrent/peerinfo.cpp
+     bittorrent/portforwarderimpl.cpp
+     bittorrent/resumedatastorage.cpp
++    bittorrent/biglybtpunch.h
+     bittorrent/autostun.h
+     bittorrent/autostun.cpp
+     bittorrent/autostunchannel.h
+diff --git a/src/base/bittorrent/autostun.cpp b/src/base/bittorrent/autostun.cpp
+index 4318735..94cdf92 100644
+--- a/src/base/bittorrent/autostun.cpp
++++ b/src/base/bittorrent/autostun.cpp
+@@ -6,6 +6,7 @@
+ #include "sessionimpl.h"
+ #ifdef TORRENT_HAS_AUTOSTUN
+ #include "autostunchannel.h"
++#include "biglybtpunch.h"
+ #endif
+ 
+ using namespace Qt::StringLiterals;
+@@ -22,12 +23,18 @@ namespace
+     class Listener final : public libtorrent::autostun_listener
+     {
+     public:
+-        Listener(const QJsonObject &cfg, quint32 ip, int tcp, int udp, const std::string &device)
++        Listener(const QJsonObject &cfg, bool punchEnabled, quint32 ip, int tcp, int udp, const std::string &device)
+             : m_key(QHostAddress(ip).toString() + u':' + QString::number(tcp))
+             , m_tcp(cfg, Channel::Mode::TcpBinding, ip, tcp, device), m_udp(cfg, Channel::Mode::UdpBinding, ip, udp, device)
+             , m_http(cfg, Channel::Mode::HttpKeepalive, ip, tcp, device)
+             , m_strategy(cfg[u"strategy"].toString())
++            , m_stunEnabled(cfg[u"enabled"].toBool())
++            , m_punchEnabled(punchEnabled)
++            , m_punch(udp)
+         {
++#ifdef TORRENT_HAS_BIGLYBT
++            reuse_tcp = m_stunEnabled;
++#endif
+         }
+ 
+         ~Listener() override
+@@ -37,8 +44,41 @@ namespace
+             changed |= (tracker_port || dht_port);
+         }
+ 
++#ifdef TORRENT_HAS_BIGLYBT
++        void punch(std::uint32_t ip, int port, std::function<void(int)> retry) override
++        {
++            if (m_punchEnabled && !m_punch.active())
++                m_punch.start({ip, port}, std::move(retry));
++        }
++#endif
++
+         void tick(const sender &send, bool tcp, bool utp, bool dht) override
+         {
++            if (!utp || !dht)
++                m_punch.cancel();
++            if (m_punch.active())
++            {
++                if (!m_seed && !m_resolving)
++                {
++                    m_resolving = true;
++                    m_io.restart();
++                    m_resolver.async_resolve(Tcp::v4(), "dht.biglybt.com", "6881"
++                        , [this](const Error &ec, const Tcp::resolver::results_type &results)
++                    {
++                        m_resolving = false;
++                        if (ec || results.empty())
++                            m_punch.cancel();
++                        else
++                            m_seed = results.begin()->endpoint().address().to_v4().to_uint();
++                    });
++                }
++                if (m_resolving)
++                    m_io.poll();
++                if (m_seed)
++                    m_punch.tick(send, m_seed);
++            }
++            if (!m_stunEnabled)
++                return;
+             m_http.tick(tcp, send);
+             tcp_port = m_tcp.tick(tcp, send);
+             udp_port = m_udp.tick(utp || dht, send);
+@@ -63,7 +103,9 @@ namespace
+ 
+         bool receive(std::uint32_t ip, int port, const char *buf, int size) override
+         {
+-            return (size <= 4116) && m_udp.receive({ip, port}, QByteArray::fromRawData(buf, size));
++            const auto packet = QByteArray::fromRawData(buf, size);
++            return m_punch.receive({ip, port}, packet)
++                || (m_stunEnabled && (size <= 4116) && m_udp.receive({ip, port}, packet));
+         }
+ 
+     private:
+@@ -71,6 +113,13 @@ namespace
+         Channel m_tcp, m_udp, m_http;
+         const QString m_strategy;
+         QJsonObject m_previous;
++        const bool m_stunEnabled;
++        const bool m_punchEnabled;
++        BiglyBTPunch m_punch;
++        asio::io_context m_io;
++        Tcp::resolver m_resolver {m_io};
++        bool m_resolving = false;
++        quint32 m_seed = 0;
+     };
+ #endif
+ }
+@@ -98,12 +147,17 @@ void BitTorrent::SessionImpl::refreshAutoStun()
+ {
+ #ifdef TORRENT_HAS_AUTOSTUN
+     const auto cfg = AutoStun::config();
+-    if (!cfg[u"enabled"].toBool())
++#ifdef TORRENT_HAS_BIGLYBT
++    const bool punchEnabled = isBiglyBTHolePunchEnabled();
++#else
++    constexpr bool punchEnabled = false;
++#endif
++    if (!cfg[u"enabled"].toBool() && !punchEnabled)
+         m_nativeSession->set_autostun({});
+     else
+-        m_nativeSession->set_autostun([cfg](quint32 ip, int tcp, int udp, const std::string &device)
++        m_nativeSession->set_autostun([cfg, punchEnabled](quint32 ip, int tcp, int udp, const std::string &device)
+         {
+-            return std::make_shared<Listener>(cfg, ip, tcp, udp, device);
++            return std::make_shared<Listener>(cfg, punchEnabled, ip, tcp, udp, device);
+         });
+ #endif
+ }
+diff --git a/src/base/bittorrent/biglybtpunch.h b/src/base/bittorrent/biglybtpunch.h
+new file mode 100644
+index 0000000..73727c9
+--- /dev/null
++++ b/src/base/bittorrent/biglybtpunch.h
+@@ -0,0 +1,347 @@
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <functional>
++#include <utility>
++
++#include <QCryptographicHash>
++#include <QDataStream>
++#include <QDateTime>
++#include <QIODevice>
++#include <QMap>
++#include <QSet>
++
++#include "stunmessage.h"
++
++// Initiator side of BiglyBT's DHTNATPuncherImpl, on the Azureus IPv4 DHT.
++// One bounded lookup per listener. All calls run on libtorrent's network thread.
++class BiglyBTPunch
++{
++    using Endpoint = AutoStun::Endpoint;
++    using Clock = std::chrono::steady_clock;
++    using Sender = std::function<void(quint32, int, const char *, int)>;
++    enum Action : quint32 { FindNode = 1028, FindValue = 1030, Error = 1032, Data = 1035 };
++    static constexpr quint8 Version = 51;
++
++    static QByteArray hash(const QByteArray &bytes)
++    {
++        return QCryptographicHash::hash(bytes, QCryptographicHash::Sha1);
++    }
++
++    // DHTUDPUtils.getNodeID, PROTOCOL_VERSION_RESTRICT_ID3.
++    static QByteArray nodeId(const Endpoint ep)
++    {
++        const quint64 ip = ep.ip;
++        const quint64 low = (((ip & 255) << 8) | (ep.port % 5)) % 50;
++        const quint64 mid = (((ip & 0xff00) << 8) | low) % 2500;
++        return hash(QByteArray::number(((ip & 0xffff0000) << 8) | mid));
++    }
++
++    static bool valid(const Endpoint ep)
++    {
++        const QHostAddress addr(ep.ip);
++        return (ep.port >= 1024) && (ep.port <= 65535) && addr.isGlobal()
++            && !addr.isInSubnet(QHostAddress(0x0a000000), 8)
++            && !addr.isInSubnet(QHostAddress(0xac100000), 12)
++            && !addr.isInSubnet(QHostAddress(0xc0a80000), 16)
++            && !addr.isInSubnet(QHostAddress(0x64400000), 10)
++            && ((ep.ip >> 24) != 0) && ((ep.ip >> 24) < 224);
++    }
++
++    static Endpoint address(QDataStream &in)
++    {
++        quint8 size = 0;
++        quint32 ip = 0;
++        quint16 port = 0;
++        in >> size;
++        if (size != 4)
++            in.setStatus(QDataStream::ReadCorruptData);
++        in >> ip >> port;
++        return {ip, port};
++    }
++
++    static Endpoint contact(QDataStream &in)
++    {
++        quint8 type = 0, version = 0;
++        in >> type >> version;
++        const auto ep = address(in);
++        return ((type == 1) && (version >= Version) && valid(ep)) ? ep : Endpoint {};
++    }
++
++    QByteArray request(Action action, quint64 connection) const
++    {
++        QByteArray packet;
++        QDataStream out(&packet, QIODevice::WriteOnly);
++        out << connection << quint32(action) << m_transaction << Version << quint8(0xff)
++            << quint32(0) << Version << quint8(4) << m_local.ip << quint16(m_local.port)
++            << m_instance << QDateTime::currentMSecsSinceEpoch() << quint8(0);
++        return packet;
++    }
++
++    QByteArray transfer(const QByteArray &key, const QByteArray &body, int ack = 0) const
++    {
++        auto packet = request(Data, m_connection);
++        QDataStream out(&packet, QIODevice::Append);
++        out << quint8(ack ? 3 : 2) << quint8(20);
++        out.writeRawData(m_handler.constData(), 20);
++        out << quint8(key.size());
++        out.writeRawData(key.constData(), key.size());
++        out << quint32(0) << quint32(ack ? ack : body.size()) << quint32(body.size()) << quint16(body.size());
++        packet += body;
++        return packet;
++    }
++
++    void addContacts(QDataStream &in)
++    {
++        quint16 count = 0;
++        in >> count;
++        for (int i = 0; (i < std::min<int>(count, 32)) && (in.status() == QDataStream::Ok); ++i)
++        {
++            const auto ep = contact(in);
++            if (!ep.ip || m_seen.contains(ep.ip))
++                continue;
++            m_seen.insert(ep.ip);
++            auto distance = nodeId(ep);
++            for (int j = 0; j < 20; ++j)
++                distance[j] = distance[j] ^ m_key[j];
++            m_nodes.insert(distance, ep);
++        }
++    }
++
++    bool readTransfer(const QByteArray &packet)
++    {
++        // ACT_DATA is itself a request. The response uses a new connection ID
++        // and echoes the random call key, not the original transaction ID.
++        if ((packet.size() < 100) || (packet[16] != Version) || (packet[23] != 4)
++            || (packet.mid(18, 4) != QByteArray(4, 0)) || (packet[43] != 2)
++            || (packet[44] != 20) || (packet.mid(45, 20) != m_handler))
++            return false;
++        if ((packet[65] != 20) || (packet.mid(66, 20) != m_call))
++            return false;
++
++        const auto body = packet.mid(100);
++        const char *lengths = packet.constData() + 86;
++        if (qFromBigEndian<quint32>(lengths) || (qFromBigEndian<quint32>(lengths + 4) != body.size())
++            || (qFromBigEndian<quint32>(lengths + 8) != body.size())
++            || (qFromBigEndian<quint16>(lengths + 12) != body.size()))
++            return false;
++
++        m_connection = qFromBigEndian<quint64>(packet.constData());
++        m_ack = transfer(m_call, {}, body.size());
++        // PeerNATTraverser returns an empty client_data dictionary.
++        const QByteArray prefix = "d11:client_datade2:oki1e4:porti";
++        if (body.startsWith(prefix) && body.endsWith("e4:typei3ee"))
++        {
++            const auto port = body.mid(prefix.size(), body.size() - prefix.size() - 11).toInt();
++            if (valid({m_target.ip, port}))
++            {
++                m_target.port = port;
++                m_success = true;
++            }
++        }
++        return true;
++    }
++
++public:
++    explicit BiglyBTPunch(int port) : m_local {0, port} {}
++
++    void start(Endpoint target, std::function<void(int)> retry)
++    {
++        const auto now = Clock::now();
++        if (m_retry || (now < m_next) || !valid(target))
++            return;
++        m_next = now + std::chrono::seconds(60);
++        m_retry = std::move(retry);
++        m_target = target;
++        m_key = hash(nodeId(target) + ":DHTNATPuncher");
++        m_nodes.clear();
++        m_seen.clear();
++        m_budget = 16;
++        m_action = FindNode;
++        m_deadline = {};
++        m_success = false;
++        m_inboundPort = 0;
++        m_inboundAck.clear();
++        m_ack.clear();
++        m_call.clear();
++    }
++
++    bool active() const { return bool(m_retry); }
++    void cancel() { m_retry = {}; }
++
++    void tick(const Sender &send, quint32 seed)
++    {
++        using namespace std::chrono_literals;
++        if (!m_retry)
++            return;
++        const auto now = Clock::now();
++        if (!m_inboundAck.isEmpty())
++        {
++            send(m_target.ip, m_inboundPort, m_inboundAck.constData(), m_inboundAck.size());
++            m_inboundAck.clear();
++        }
++        if (!m_ack.isEmpty())
++        {
++            send(m_remote.ip, m_remote.port, m_ack.constData(), m_ack.size());
++            m_ack.clear();
++            if (m_success)
++            {
++                if (m_inboundPort)
++                    m_target.port = m_inboundPort;
++                m_connection = QRandomGenerator::system()->generate64() | (quint64(1) << 63);
++                const auto tunnel = transfer({}, "d4:typei7ee");
++                send(m_target.ip, m_target.port, tunnel.constData(), tunnel.size());
++                std::exchange(m_retry, {})(m_target.port);
++            }
++            else
++                m_retry = {};
++            return;
++        }
++        if (now < m_deadline)
++            return;
++        if (!valid({seed, 6881}) || (--m_budget < 0) || ((m_action == Data) && !m_call.isEmpty()))
++        {
++            m_retry = {};
++            return;
++        }
++
++        auto *rng = QRandomGenerator::system();
++        m_connection = rng->generate64() | (quint64(1) << 63);
++        m_transaction = rng->generate();
++        m_deadline = now + 2s;
++        QByteArray packet;
++        if (m_action == Data)
++        {
++            for (int i = 0; i < 5; ++i)
++            {
++                const auto random = rng->generate();
++                m_call.append(reinterpret_cast<const char *>(&random), 4);
++            }
++            const QByteArray endpoint = '/' + QHostAddress(m_target.ip).toString().toLatin1() + ':' + QByteArray::number(m_target.port);
++            packet = transfer(m_call, "d11:client_datad9:_travreasi1ee6:target"
++                + QByteArray::number(endpoint.size()) + ':' + endpoint + "4:typei2ee");
++            m_deadline = now + 30s;
++        }
++        else
++        {
++            const bool bootstrap = (m_action == FindNode);
++            if (!bootstrap && m_nodes.isEmpty())
++            {
++                m_retry = {};
++                return;
++            }
++            m_remote = bootstrap ? Endpoint {seed, 6881} : m_nodes.take(m_nodes.firstKey());
++            packet = request(m_action, m_connection);
++            packet += char(20);
++            packet += bootstrap ? nodeId(m_local) : m_key;
++            packet += bootstrap ? QByteArray(8, 0) : QByteArray::fromHex("0001");
++            if (bootstrap)
++                m_deadline = now + 5s;
++        }
++        send(m_remote.ip, m_remote.port, packet.constData(), packet.size());
++    }
++
++    bool receive(Endpoint from, const QByteArray &packet)
++    {
++        if (!m_retry || (packet.size() < 27) || (packet.size() > 1500))
++            return false;
++        // The target can send RT_TUNNEL_INBOUND before the relay replies.
++        // Its observed source port takes precedence over the relay's estimate.
++        if ((m_action == Data) && !m_call.isEmpty() && !m_inboundPort
++            && (from.ip == m_target.ip) && valid(from) && (packet.size() == 91)
++            && (packet[16] == Version) && (packet[43] == 2) && (packet.mid(45, 20) == m_handler)
++            && (packet.mid(65) == QByteArray::fromHex("00000000000000000b0000000b000b") + "d4:typei6ee"))
++        {
++            m_inboundPort = from.port;
++            m_connection = qFromBigEndian<quint64>(packet.constData());
++            m_inboundAck = transfer({}, {}, 11);
++            return true;
++        }
++        if (from != m_remote)
++            return false;
++        if (m_action == Data)
++            return m_ack.isEmpty() && !m_call.isEmpty() && readTransfer(packet);
++
++        QDataStream in(packet);
++        quint32 action = 0, transaction = 0, network = 0;
++        quint64 connection = 0;
++        quint8 version = 0, vendor = 0;
++        in >> action >> transaction >> connection >> version >> vendor >> network;
++        if ((transaction != m_transaction) || (connection != m_connection) || network || (version != Version))
++            return false;
++        in.skipRawData(5); // instance and flags
++        if (action == Error)
++        {
++            quint32 error = 0;
++            in >> error;
++            const auto observed = address(in);
++            if ((error == 1) && valid(observed) && (observed.ip != m_local.ip))
++            {
++                m_local = observed;
++                m_nodes.insert(m_key, from);
++            }
++        }
++        else if (action == m_action + 1)
++        {
++            if (m_action == FindNode)
++            {
++                in.skipRawData(12); // anti-spoof token, status and size estimate
++                quint8 positions = 0;
++                in >> positions;
++                while (positions-- && (in.status() == QDataStream::Ok))
++                {
++                    quint8 type = 0, size = 0;
++                    in >> type >> size;
++                    in.skipRawData(size);
++                }
++                addContacts(in);
++                m_action = FindValue;
++            }
++            else
++            {
++                bool continuation = false, hit = false;
++                in >> continuation >> hit;
++                if (!hit)
++                    addContacts(in);
++                else
++                {
++                    quint8 diversification = 0, format = 0;
++                    quint16 count = 0, size = 0;
++                    in >> diversification >> count;
++                    in.skipRawData(12); // value version and creation time
++                    in >> size >> format;
++                    const auto relay = contact(in);
++                    const auto publisher = contact(in);
++                    if (count && (size == 10) && !format && relay.ip && (publisher == m_target)
++                        && (in.status() == QDataStream::Ok))
++                    {
++                        m_remote = relay;
++                        m_action = Data;
++                    }
++                }
++            }
++        }
++        else
++            return false;
++        m_deadline = {};
++        return true;
++    }
++
++private:
++    const quint32 m_instance = QRandomGenerator::global()->generate();
++    const QByteArray m_handler = hash("Aelitis:NATPuncher:TransferHandlerKey");
++    Endpoint m_local, m_target, m_remote;
++    QMap<QByteArray, Endpoint> m_nodes;
++    QSet<quint32> m_seen;
++    QByteArray m_key, m_call, m_ack;
++    Action m_action = FindNode;
++    quint32 m_transaction = 0;
++    quint64 m_connection = 0;
++    Clock::time_point m_deadline, m_next;
++    std::function<void(int)> m_retry;
++    QByteArray m_inboundAck;
++    int m_inboundPort = 0;
++    int m_budget = 0;
++    bool m_success = false;
++};
+diff --git a/src/base/bittorrent/session.h b/src/base/bittorrent/session.h
+index e7f35a3..912e006 100644
+--- a/src/base/bittorrent/session.h
++++ b/src/base/bittorrent/session.h
+@@ -206,6 +206,8 @@ namespace BitTorrent
+         virtual const ShareLimits &shareLimits() const = 0;
+         virtual void setShareLimits(ShareLimits shareLimits) = 0;
+ 
++        virtual bool isBiglyBTHolePunchEnabled() const = 0;
++        virtual void setBiglyBTHolePunchEnabled(bool enabled) = 0;
+         virtual QString getDHTBootstrapNodes() const = 0;
+         virtual void setDHTBootstrapNodes(const QString &nodes) = 0;
+         virtual QString getWebTorrentSTUNServer() const = 0;
+diff --git a/src/base/bittorrent/sessionimpl.cpp b/src/base/bittorrent/sessionimpl.cpp
+index fd09cbd..fa9fdfd 100644
+--- a/src/base/bittorrent/sessionimpl.cpp
++++ b/src/base/bittorrent/sessionimpl.cpp
+@@ -483,6 +483,7 @@ QStringList Session::expandCategory(const QString &category)
+ 
+ SessionImpl::SessionImpl(QObject *parent)
+     : Session(parent)
++    , m_biglyBTHolePunchEnabled(BITTORRENT_SESSION_KEY(u"BiglyBTHolePunchEnabled"_s), true)
+     , m_DHTBootstrapNodes(BITTORRENT_SESSION_KEY(u"DHTBootstrapNodes"_s), DEFAULT_DHT_BOOTSTRAP_NODES)
+     , m_webTorrentSTUNServer(BITTORRENT_SESSION_KEY(u"WebTorrentSTUNServer"_s), u"stun.l.google.com:19302"_s)
+     , m_isDHTEnabled(BITTORRENT_SESSION_KEY(u"DHTEnabled"_s), true)
+@@ -828,6 +829,20 @@ SessionImpl::~SessionImpl()
+         LogMsg(tr("Session shutdown timed out."));
+ }
+ 
++bool SessionImpl::isBiglyBTHolePunchEnabled() const
++{
++    return m_biglyBTHolePunchEnabled;
++}
++
++void SessionImpl::setBiglyBTHolePunchEnabled(const bool enabled)
++{
++    if (enabled == isBiglyBTHolePunchEnabled())
++        return;
++
++    m_biglyBTHolePunchEnabled = enabled;
++    refreshAutoStun();
++}
++
+ QString SessionImpl::getDHTBootstrapNodes() const
+ {
+     const QString nodes = m_DHTBootstrapNodes;
+diff --git a/src/base/bittorrent/sessionimpl.h b/src/base/bittorrent/sessionimpl.h
+index 74eabc7..5e36493 100644
+--- a/src/base/bittorrent/sessionimpl.h
++++ b/src/base/bittorrent/sessionimpl.h
+@@ -190,6 +190,8 @@ namespace BitTorrent
+         const ShareLimits &shareLimits() const override;
+         void setShareLimits(ShareLimits shareLimits) override;
+ 
++        bool isBiglyBTHolePunchEnabled() const override;
++        void setBiglyBTHolePunchEnabled(bool enabled) override;
+         QString getDHTBootstrapNodes() const override;
+         void setDHTBootstrapNodes(const QString &nodes) override;
+         QString getWebTorrentSTUNServer() const override;
+@@ -702,6 +704,7 @@ namespace BitTorrent
+         void updateTrackersFromURL();
+         void updateTrackersFromFile();
+ 
++        CachedSettingValue<bool> m_biglyBTHolePunchEnabled;
+         CachedSettingValue<QString> m_DHTBootstrapNodes;
+         CachedSettingValue<QString> m_webTorrentSTUNServer;
+         CachedSettingValue<bool> m_isDHTEnabled;
+diff --git a/src/gui/advancedsettings.cpp b/src/gui/advancedsettings.cpp
+index fc2c957..460382b 100644
+--- a/src/gui/advancedsettings.cpp
++++ b/src/gui/advancedsettings.cpp
+@@ -178,6 +178,7 @@ namespace
+         PEER_TURNOVER_INTERVAL,
+         REQUEST_QUEUE_SIZE,
+         MAX_OUTSTANDING_BLOCK_REQUESTS,
++        BIGLYBT_HOLE_PUNCH,
+         DHT_BOOTSTRAP_NODES,
+ #if LIBTORRENT_VERSION_NUM >= 20100
+         WEBTORRENT_STUN_SERVER,
+@@ -400,7 +401,7 @@ void AdvancedSettings::saveAdvancedSettings() const
+     session->setRequestQueueSize(m_spinBoxRequestQueueSize.value());
+     // Maximum outstanding requests from a single peer
+     session->setMaxOutstandingBlockRequests(m_spinBoxMaxOutstandingBlockRequests.value());
+-    // DHT bootstrap nodes
++    session->setBiglyBTHolePunchEnabled(m_checkBoxBiglyBTHolePunch.isChecked());
+     session->setDHTBootstrapNodes(m_lineEditDHTBootstrapNodes.text());
+ #if LIBTORRENT_VERSION_NUM >= 20100
+     // STUN server for WebTorrent NAT traversal
+@@ -1033,6 +1034,9 @@ void AdvancedSettings::loadAdvancedSettings()
+     m_spinBoxMaxOutstandingBlockRequests.setValue(session->maxOutstandingBlockRequests());
+     addRow(MAX_OUTSTANDING_BLOCK_REQUESTS, (tr("Maximum outstanding block requests from a peer") + u' ' + makeLink(u"https://www.libtorrent.org/reference-Settings.html#max_allowed_in_request_queue", u"(?)"))
+             , &m_spinBoxMaxOutstandingBlockRequests);
++    m_checkBoxBiglyBTHolePunch.setChecked(session->isBiglyBTHolePunchEnabled());
++    addRow(BIGLYBT_HOLE_PUNCH, tr("Enable BiglyBT DHT hole punching"), &m_checkBoxBiglyBTHolePunch);
++
+     // DHT bootstrap nodes
+     m_lineEditDHTBootstrapNodes.setPlaceholderText(tr("Resets to default if empty"));
+     m_lineEditDHTBootstrapNodes.setText(session->getDHTBootstrapNodes());
+diff --git a/src/gui/advancedsettings.h b/src/gui/advancedsettings.h
+index 0cc4202..b20501f 100644
+--- a/src/gui/advancedsettings.h
++++ b/src/gui/advancedsettings.h
+@@ -78,6 +78,7 @@ private:
+              m_spinBoxSendBufferWatermarkFactor, m_spinBoxConnectionSpeed, m_spinBoxSocketSendBufferSize, m_spinBoxSocketReceiveBufferSize, m_spinBoxSocketBacklogSize,
+              m_spinBoxAnnouncePort, m_spinBoxMaxConcurrentHTTPAnnounces, m_spinBoxStopTrackerTimeout, m_spinBoxSessionShutdownTimeout,
+              m_spinBoxSavePathHistoryLength, m_spinBoxPeerTurnover, m_spinBoxPeerTurnoverCutoff, m_spinBoxPeerTurnoverInterval, m_spinBoxRequestQueueSize, m_spinBoxMaxOutstandingBlockRequests;
++    QCheckBox m_checkBoxBiglyBTHolePunch;
+     QCheckBox m_checkBoxOsCache, m_checkBoxRecheckCompleted, m_checkBoxResolveCountries, m_checkBoxResolveHosts,
+               m_checkBoxProgramNotifications, m_checkBoxTorrentAddedNotifications, m_checkBoxReannounceWhenAddressChanged, m_checkBoxTrackerFavicon, m_checkBoxTrackerStatus,
+               m_checkBoxTrackerPortForwarding, m_checkBoxIgnoreSSLErrors, m_checkBoxConfirmTorrentRecheck, m_checkBoxConfirmRemoveAllTags, m_checkBoxAnnounceAllTrackers,
+diff --git a/src/webui/api/appcontroller.cpp b/src/webui/api/appcontroller.cpp
+index fee4bd8..85cd88e 100644
+--- a/src/webui/api/appcontroller.cpp
++++ b/src/webui/api/appcontroller.cpp
+@@ -553,6 +553,7 @@ void AppController::preferencesAction()
+     // Maximum outstanding requests from a single peer
+     data[u"max_outstanding_block_requests"_s] = session->maxOutstandingBlockRequests();
+     // DHT bootstrap nodes
++    data[u"biglybt_hole_punch"_s] = session->isBiglyBTHolePunchEnabled();
+     data[u"dht_bootstrap_nodes"_s] = session->getDHTBootstrapNodes();
+     // STUN server for WebTorrent NAT traversal
+     data[u"webtorrent_stun_server"_s] = session->getWebTorrentSTUNServer();
+@@ -1378,6 +1379,9 @@ void AppController::setPreferencesAction()
+     if (hasKey(u"max_outstanding_block_requests"_s))
+         session->setMaxOutstandingBlockRequests(it.value().toInt());
+     // DHT bootstrap nodes
++    if (hasKey(u"biglybt_hole_punch"_s) && it.value().isBool())
++        session->setBiglyBTHolePunchEnabled(it.value().toBool());
++
+     if (hasKey(u"dht_bootstrap_nodes"_s))
+         session->setDHTBootstrapNodes(it.value().toString());
+     // STUN server for WebTorrent NAT traversal
+diff --git a/src/webui/www/private/views/preferences.html b/src/webui/www/private/views/preferences.html
+index b727fbd..b8f6fd0 100644
+--- a/src/webui/www/private/views/preferences.html
++++ b/src/webui/www/private/views/preferences.html
+@@ -2061,6 +2061,14 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+                         <input type="text" id="maxOutstandingBlockRequests" style="width: 15em;">
+                     </td>
+                 </tr>
++                <tr>
++                    <td>
++                        <label for="biglybtHolePunch">QBT_TR(Enable BiglyBT DHT hole punching)QBT_TR[CONTEXT=AdvancedSettings]</label>
++                    </td>
++                    <td>
++                        <input type="checkbox" id="biglybtHolePunch">
++                    </td>
++                </tr>
+                 <tr>
+                     <td>
+                         <label for="dhtBootstrapNodes">QBT_TR(DHT bootstrap nodes:)QBT_TR[CONTEXT=OptionsDialog]&nbsp;<a href="https://www.libtorrent.org/reference-Settings.html#dht_bootstrap_nodes" target="_blank">(?)</a></label>
+@@ -3414,6 +3422,7 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+                     document.getElementById("peerTurnoverInterval").value = pref.peer_turnover_interval;
+                     document.getElementById("requestQueueSize").value = pref.request_queue_size;
+                     document.getElementById("maxOutstandingBlockRequests").value = pref.max_outstanding_block_requests;
++                    document.getElementById("biglybtHolePunch").checked = pref.biglybt_hole_punch;
+                     document.getElementById("dhtBootstrapNodes").value = pref.dht_bootstrap_nodes;
+                     document.getElementById("webTorrentSTUNServer").value = pref.webtorrent_stun_server;
+                     document.getElementById("i2pInboundQuantity").value = pref.i2p_inbound_quantity;
+@@ -4027,6 +4036,7 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+ 
+             settings["request_queue_size"] = Number(document.getElementById("requestQueueSize").value);
+             settings["max_outstanding_block_requests"] = Number(document.getElementById("maxOutstandingBlockRequests").value);
++            settings["biglybt_hole_punch"] = document.getElementById("biglybtHolePunch").checked;
+             settings["dht_bootstrap_nodes"] = document.getElementById("dhtBootstrapNodes").value;
+             settings["webtorrent_stun_server"] = document.getElementById("webTorrentSTUNServer").value;
+             settings["i2p_inbound_quantity"] = Number(document.getElementById("i2pInboundQuantity").value);
