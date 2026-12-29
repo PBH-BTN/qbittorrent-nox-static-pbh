@@ -5,8 +5,8 @@ Subject: [PATCH] Shield: Initiate BiglyBT DHT hole punching for failed peers
 
 ---
  src/base/CMakeLists.txt                      |   1 +
- src/base/bittorrent/autostun.cpp             |  64 +++-
- src/base/bittorrent/biglybtpunch.h           | 347 +++++++++++++++++++
+ src/base/bittorrent/autostun.cpp             |  73 +++-
+ src/base/bittorrent/biglybtpunch.h           | 363 +++++++++++++++++++
  src/base/bittorrent/session.h                |   2 +
  src/base/bittorrent/sessionimpl.cpp          |  15 +
  src/base/bittorrent/sessionimpl.h            |   3 +
@@ -14,7 +14,7 @@ Subject: [PATCH] Shield: Initiate BiglyBT DHT hole punching for failed peers
  src/gui/advancedsettings.h                   |   1 +
  src/webui/api/appcontroller.cpp              |   4 +
  src/webui/www/private/views/preferences.html |  10 +
- 10 files changed, 447 insertions(+), 6 deletions(-)
+ 10 files changed, 472 insertions(+), 6 deletions(-)
  create mode 100644 src/base/bittorrent/biglybtpunch.h
 
 diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
@@ -30,7 +30,7 @@ index 5197a6d..a87c943 100644
      bittorrent/autostun.cpp
      bittorrent/autostunchannel.h
 diff --git a/src/base/bittorrent/autostun.cpp b/src/base/bittorrent/autostun.cpp
-index 4318735..94cdf92 100644
+index 4318735..1dd9f05 100644
 --- a/src/base/bittorrent/autostun.cpp
 +++ b/src/base/bittorrent/autostun.cpp
 @@ -6,6 +6,7 @@
@@ -61,49 +61,58 @@ index 4318735..94cdf92 100644
          }
  
          ~Listener() override
-@@ -37,8 +44,41 @@ namespace
+@@ -37,8 +44,50 @@ namespace
              changed |= (tracker_port || dht_port);
          }
  
 +#ifdef TORRENT_HAS_BIGLYBT
 +        void punch(std::uint32_t ip, int port, std::function<void(int)> retry) override
 +        {
-+            if (m_punchEnabled && !m_punch.active())
-+                m_punch.start({ip, port}, std::move(retry));
++            if (!m_punchEnabled || m_punch.active() || m_resolving)
++                return;
++            m_punch.start({ip, port}, std::move(retry));
++            if (!m_punch.active())
++                return;
++
++            m_seeds.clear();
++            m_resolving = true;
++            if (m_io.stopped())
++                m_io.restart();
++            m_resolver.async_resolve(Tcp::v4(), "dht.biglybt.com", "6881"
++                , [this](const Error &ec, const Tcp::resolver::results_type &results)
++            {
++                m_resolving = false;
++                if (ec || results.empty())
++                    return m_punch.cancel();
++                for (const auto &entry : results)
++                {
++                    const quint32 seed = entry.endpoint().address().to_v4().to_uint();
++                    if (!m_seeds.contains(seed))
++                        m_seeds.append(seed);
++                }
++            });
++        }
++
++        void cancel_punch() override
++        {
++            if (m_punch.active() && m_resolving)
++                m_resolver.cancel();
++            m_punch.cancel();
 +        }
 +#endif
 +
          void tick(const sender &send, bool tcp, bool utp, bool dht) override
          {
-+            if (!utp || !dht)
-+                m_punch.cancel();
-+            if (m_punch.active())
-+            {
-+                if (!m_seed && !m_resolving)
-+                {
-+                    m_resolving = true;
-+                    m_io.restart();
-+                    m_resolver.async_resolve(Tcp::v4(), "dht.biglybt.com", "6881"
-+                        , [this](const Error &ec, const Tcp::resolver::results_type &results)
-+                    {
-+                        m_resolving = false;
-+                        if (ec || results.empty())
-+                            m_punch.cancel();
-+                        else
-+                            m_seed = results.begin()->endpoint().address().to_v4().to_uint();
-+                    });
-+                }
-+                if (m_resolving)
-+                    m_io.poll();
-+                if (m_seed)
-+                    m_punch.tick(send, m_seed);
-+            }
++            if (m_resolving)
++                m_io.poll();
++            if (m_punch.active() && !m_resolving)
++                m_punch.tick(send, m_seeds);
 +            if (!m_stunEnabled)
 +                return;
              m_http.tick(tcp, send);
              tcp_port = m_tcp.tick(tcp, send);
              udp_port = m_udp.tick(utp || dht, send);
-@@ -63,7 +103,9 @@ namespace
+@@ -63,7 +112,9 @@ namespace
  
          bool receive(std::uint32_t ip, int port, const char *buf, int size) override
          {
@@ -114,7 +123,7 @@ index 4318735..94cdf92 100644
          }
  
      private:
-@@ -71,6 +113,13 @@ namespace
+@@ -71,6 +122,13 @@ namespace
          Channel m_tcp, m_udp, m_http;
          const QString m_strategy;
          QJsonObject m_previous;
@@ -124,11 +133,11 @@ index 4318735..94cdf92 100644
 +        asio::io_context m_io;
 +        Tcp::resolver m_resolver {m_io};
 +        bool m_resolving = false;
-+        quint32 m_seed = 0;
++        QList<quint32> m_seeds;
      };
  #endif
  }
-@@ -98,12 +147,17 @@ void BitTorrent::SessionImpl::refreshAutoStun()
+@@ -98,12 +156,17 @@ void BitTorrent::SessionImpl::refreshAutoStun()
  {
  #ifdef TORRENT_HAS_AUTOSTUN
      const auto cfg = AutoStun::config();
@@ -151,10 +160,10 @@ index 4318735..94cdf92 100644
  }
 diff --git a/src/base/bittorrent/biglybtpunch.h b/src/base/bittorrent/biglybtpunch.h
 new file mode 100644
-index 0000000..73727c9
+index 0000000..80a3fc6
 --- /dev/null
 +++ b/src/base/bittorrent/biglybtpunch.h
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,363 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -166,6 +175,7 @@ index 0000000..73727c9
 +#include <QDataStream>
 +#include <QDateTime>
 +#include <QIODevice>
++#include <QList>
 +#include <QMap>
 +#include <QSet>
 +
@@ -315,6 +325,7 @@ index 0000000..73727c9
 +        m_nodes.clear();
 +        m_seen.clear();
 +        m_budget = 16;
++        m_seedIndex = 0;
 +        m_action = FindNode;
 +        m_deadline = {};
 +        m_success = false;
@@ -327,7 +338,7 @@ index 0000000..73727c9
 +    bool active() const { return bool(m_retry); }
 +    void cancel() { m_retry = {}; }
 +
-+    void tick(const Sender &send, quint32 seed)
++    void tick(const Sender &send, const QList<quint32> &seeds)
 +    {
 +        using namespace std::chrono_literals;
 +        if (!m_retry)
@@ -342,22 +353,25 @@ index 0000000..73727c9
 +        {
 +            send(m_remote.ip, m_remote.port, m_ack.constData(), m_ack.size());
 +            m_ack.clear();
-+            if (m_success)
-+            {
-+                if (m_inboundPort)
-+                    m_target.port = m_inboundPort;
-+                m_connection = QRandomGenerator::system()->generate64() | (quint64(1) << 63);
-+                const auto tunnel = transfer({}, "d4:typei7ee");
-+                send(m_target.ip, m_target.port, tunnel.constData(), tunnel.size());
-+                std::exchange(m_retry, {})(m_target.port);
-+            }
-+            else
-+                m_retry = {};
++            if (!m_success)
++                return cancel();
++
++            m_connection = QRandomGenerator::system()->generate64() | (quint64(1) << 63);
++            const auto tunnel = transfer({}, "d4:typei7ee");
++            send(m_target.ip, m_inboundPort ? m_inboundPort : m_target.port, tunnel.constData(), tunnel.size());
++            // RT_TUNNEL_INBOUND can arrive after the relay reply. Send the
++            // outbound probe now and give the direct path time to respond.
++            m_deadline = now + 3s;
++        }
++        if (m_success)
++        {
++            if (m_inboundPort || (now >= m_deadline))
++                std::exchange(m_retry, {})(m_inboundPort ? m_inboundPort : m_target.port);
 +            return;
 +        }
 +        if (now < m_deadline)
 +            return;
-+        if (!valid({seed, 6881}) || (--m_budget < 0) || ((m_action == Data) && !m_call.isEmpty()))
++        if ((--m_budget < 0) || ((m_action == Data) && !m_call.isEmpty()))
 +        {
 +            m_retry = {};
 +            return;
@@ -388,7 +402,17 @@ index 0000000..73727c9
 +                m_retry = {};
 +                return;
 +            }
-+            m_remote = bootstrap ? Endpoint {seed, 6881} : m_nodes.take(m_nodes.firstKey());
++            if (bootstrap)
++            {
++                // Rotate on timeout. DNS results are scoped to this attempt.
++                if (seeds.isEmpty())
++                    return cancel();
++                m_remote = {seeds.at(m_seedIndex++ % seeds.size()), 6881};
++                if (!valid(m_remote))
++                    return;
++            }
++            else
++                m_remote = m_nodes.take(m_nodes.firstKey());
 +            packet = request(m_action, m_connection);
 +            packet += char(20);
 +            packet += bootstrap ? nodeId(m_local) : m_key;
@@ -418,7 +442,7 @@ index 0000000..73727c9
 +        if (from != m_remote)
 +            return false;
 +        if (m_action == Data)
-+            return m_ack.isEmpty() && !m_call.isEmpty() && readTransfer(packet);
++            return !m_success && m_ack.isEmpty() && !m_call.isEmpty() && readTransfer(packet);
 +
 +        QDataStream in(packet);
 +        quint32 action = 0, transaction = 0, network = 0;
@@ -500,6 +524,7 @@ index 0000000..73727c9
 +    QByteArray m_inboundAck;
 +    int m_inboundPort = 0;
 +    int m_budget = 0;
++    int m_seedIndex = 0;
 +    bool m_success = false;
 +};
 diff --git a/src/base/bittorrent/session.h b/src/base/bittorrent/session.h

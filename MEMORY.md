@@ -2,6 +2,12 @@
 
 本文件作为跨会话的持久化上下文记录，供代理快速对齐当前进度、已定决策与关键约束。
 
+## PR #5 打洞评审修复
+
+- 共享补丁 0020 每次打洞重新解析引导域名，超时轮换 IPv4 地址。收到中间节点的成功回复后立即发出探测包，最多等 3 秒获取对端实际端口，超时才使用中间节点报告的端口。
+- 两版 libtorrent 都让 µTP 重连沿用打洞的监听套接字，监听失效时放弃本次重试。关闭 DHT 或任一方向的 µTP 会取消打洞，AutoSTUN 仍按入站设置维护映射。
+- 本地 Qt 模拟验证了引导地址轮换、直连报文早到和晚到、超时回退、重复回复与取消。5.3.1 和 5.3.0 均通过 20 个补丁重放。两版 libtorrent 补丁均可应用，改动的 peer_connection.cpp、session_impl.cpp、torrent.cpp 均通过 Clang 语法检查。未完整构建客户端或实测多网卡、跨 NAT 互通。
+
 ## BiglyBT DHT 主动打洞
 
 - 共享补丁 0020 与两版 libtorrent 的 autostun.patch 配套。GUI 和 WebUI 高级选项共用 biglybt_hole_punch，默认启用，独立于 AutoSTUN。GUI 依赖缓存键包含 libtorrent 补丁。
