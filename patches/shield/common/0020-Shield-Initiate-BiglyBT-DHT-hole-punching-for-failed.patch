@@ -3,37 +3,46 @@ From: ShieldEdition <shield@localhost>
 Date: Sun, 27 Dec 2026 05:13:20 +0800
 Subject: [PATCH] Shield: Initiate BiglyBT DHT hole punching for failed peers
 
+Register and publish the local rendezvous contact and accept incoming peer traversal via that contact. Coordinate punches for verified UDP bindings without relaying torrent traffic.
 ---
- src/base/CMakeLists.txt                      |   1 +
- src/base/bittorrent/autostun.cpp             |  73 +++-
- src/base/bittorrent/biglybtpunch.h           | 363 +++++++++++++++++++
+ src/base/CMakeLists.txt                      |   2 +
+ src/base/bittorrent/autostun.cpp             | 103 ++-
+ src/base/bittorrent/biglybtpunch.cpp         | 850 +++++++++++++++++++
+ src/base/bittorrent/biglybtpunch.h           | 139 +++
  src/base/bittorrent/session.h                |   2 +
  src/base/bittorrent/sessionimpl.cpp          |  15 +
  src/base/bittorrent/sessionimpl.h            |   3 +
- src/gui/advancedsettings.cpp                 |   6 +-
+ src/gui/advancedsettings.cpp                 |   7 +-
  src/gui/advancedsettings.h                   |   1 +
  src/webui/api/appcontroller.cpp              |   4 +
  src/webui/www/private/views/preferences.html |  10 +
- 10 files changed, 472 insertions(+), 6 deletions(-)
+ 11 files changed, 1130 insertions(+), 6 deletions(-)
+ create mode 100644 src/base/bittorrent/biglybtpunch.cpp
  create mode 100644 src/base/bittorrent/biglybtpunch.h
 
 diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
-index 5197a6d..a87c943 100644
+index 5197a6d..eea535b 100644
 --- a/src/base/CMakeLists.txt
 +++ b/src/base/CMakeLists.txt
-@@ -162,6 +162,7 @@ add_library(qbt_base STATIC
+@@ -162,6 +162,8 @@ add_library(qbt_base STATIC
      bittorrent/peerinfo.cpp
      bittorrent/portforwarderimpl.cpp
      bittorrent/resumedatastorage.cpp
++    bittorrent/biglybtpunch.cpp
 +    bittorrent/biglybtpunch.h
      bittorrent/autostun.h
      bittorrent/autostun.cpp
      bittorrent/autostunchannel.h
 diff --git a/src/base/bittorrent/autostun.cpp b/src/base/bittorrent/autostun.cpp
-index 4318735..1dd9f05 100644
+index 4318735..80b3522 100644
 --- a/src/base/bittorrent/autostun.cpp
 +++ b/src/base/bittorrent/autostun.cpp
-@@ -6,6 +6,7 @@
+@@ -2,10 +2,12 @@
+ 
+ #include <libtorrent/session.hpp>
+ #include <mutex>
++#include <optional>
+ 
  #include "sessionimpl.h"
  #ifdef TORRENT_HAS_AUTOSTUN
  #include "autostunchannel.h"
@@ -41,7 +50,7 @@ index 4318735..1dd9f05 100644
  #endif
  
  using namespace Qt::StringLiterals;
-@@ -22,12 +23,18 @@ namespace
+@@ -22,12 +24,18 @@ namespace
      class Listener final : public libtorrent::autostun_listener
      {
      public:
@@ -53,7 +62,7 @@ index 4318735..1dd9f05 100644
              , m_strategy(cfg[u"strategy"].toString())
 +            , m_stunEnabled(cfg[u"enabled"].toBool())
 +            , m_punchEnabled(punchEnabled)
-+            , m_punch(udp)
++            , m_ip(ip)
          {
 +#ifdef TORRENT_HAS_BIGLYBT
 +            reuse_tcp = m_stunEnabled;
@@ -61,19 +70,70 @@ index 4318735..1dd9f05 100644
          }
  
          ~Listener() override
-@@ -37,8 +44,50 @@ namespace
+@@ -37,8 +45,50 @@ namespace
              changed |= (tracker_port || dht_port);
          }
  
 +#ifdef TORRENT_HAS_BIGLYBT
 +        void punch(std::uint32_t ip, int port, std::function<void(int)> retry) override
 +        {
-+            if (!m_punchEnabled || m_punch.active() || m_resolving)
-+                return;
-+            m_punch.start({ip, port}, std::move(retry));
-+            if (!m_punch.active())
++            if (m_punch && m_punch->start({ip, port}, std::move(retry)))
++                m_resolveAt = {};
++        }
++
++        void set_punch_port(int port, bool impliedPort) override
++        {
++            if (!m_punchEnabled)
 +                return;
 +
++            if (port && dht_port)
++            {
++                port = dht_port;
++                impliedPort = false;
++            }
++            if ((port == m_punchPort) && (impliedPort == m_impliedPort))
++                return;
++
++            m_punchPort = port;
++            m_impliedPort = impliedPort;
++            if (m_resolving)
++                m_resolver.cancel();
++            m_punch.reset();
++            m_seeds.clear();
++            m_resolveAt = {};
++            if (port)
++                m_punch.emplace(Endpoint {m_ip, port}, impliedPort);
++        }
++#endif
++
+         void tick(const sender &send, bool tcp, bool utp, bool dht) override
+         {
++            if (m_resolving)
++                m_io.poll();
++            if (m_punch)
++            {
++                if (!m_resolving && (Clock::now() >= m_resolveAt))
++                    resolveSeeds();
++                m_punch->tick(send, m_seeds);
++            }
++            if (!m_stunEnabled)
++                return;
+             m_http.tick(tcp, send);
+             tcp_port = m_tcp.tick(tcp, send);
+             udp_port = m_udp.tick(utp || dht, send);
+@@ -63,14 +113,52 @@ namespace
+ 
+         bool receive(std::uint32_t ip, int port, const char *buf, int size) override
+         {
+-            return (size <= 4116) && m_udp.receive({ip, port}, QByteArray::fromRawData(buf, size));
++            const auto packet = QByteArray::fromRawData(buf, size);
++            return (m_punch && m_punch->receive({ip, port}, packet))
++                || (m_stunEnabled && (size <= 4116) && m_udp.receive({ip, port}, packet));
+         }
+ 
+     private:
++        void resolveSeeds()
++        {
 +            m_seeds.clear();
 +            m_resolving = true;
 +            if (m_io.stopped())
@@ -82,54 +142,32 @@ index 4318735..1dd9f05 100644
 +                , [this](const Error &ec, const Tcp::resolver::results_type &results)
 +            {
 +                m_resolving = false;
-+                if (ec || results.empty())
-+                    return m_punch.cancel();
-+                for (const auto &entry : results)
++                if (!m_punch || (ec == asio::error::operation_aborted))
++                    return;
++                if (!ec)
 +                {
-+                    const quint32 seed = entry.endpoint().address().to_v4().to_uint();
-+                    if (!m_seeds.contains(seed))
-+                        m_seeds.append(seed);
++                    for (const auto &entry : results)
++                    {
++                        const quint32 seed = entry.endpoint().address().to_v4().to_uint();
++                        if (!m_seeds.contains(seed))
++                            m_seeds.append(seed);
++                    }
 +                }
++                m_resolveAt = Clock::now() + (m_seeds.isEmpty() ? 1min : 5min);
 +            });
 +        }
 +
-+        void cancel_punch() override
-+        {
-+            if (m_punch.active() && m_resolving)
-+                m_resolver.cancel();
-+            m_punch.cancel();
-+        }
-+#endif
-+
-         void tick(const sender &send, bool tcp, bool utp, bool dht) override
-         {
-+            if (m_resolving)
-+                m_io.poll();
-+            if (m_punch.active() && !m_resolving)
-+                m_punch.tick(send, m_seeds);
-+            if (!m_stunEnabled)
-+                return;
-             m_http.tick(tcp, send);
-             tcp_port = m_tcp.tick(tcp, send);
-             udp_port = m_udp.tick(utp || dht, send);
-@@ -63,7 +112,9 @@ namespace
- 
-         bool receive(std::uint32_t ip, int port, const char *buf, int size) override
-         {
--            return (size <= 4116) && m_udp.receive({ip, port}, QByteArray::fromRawData(buf, size));
-+            const auto packet = QByteArray::fromRawData(buf, size);
-+            return m_punch.receive({ip, port}, packet)
-+                || (m_stunEnabled && (size <= 4116) && m_udp.receive({ip, port}, packet));
-         }
- 
-     private:
-@@ -71,6 +122,13 @@ namespace
+         const QString m_key;
          Channel m_tcp, m_udp, m_http;
          const QString m_strategy;
          QJsonObject m_previous;
 +        const bool m_stunEnabled;
 +        const bool m_punchEnabled;
-+        BiglyBTPunch m_punch;
++        const quint32 m_ip;
++        int m_punchPort = 0;
++        bool m_impliedPort = false;
++        std::optional<BiglyBTPunch> m_punch;
++        Clock::time_point m_resolveAt {};
 +        asio::io_context m_io;
 +        Tcp::resolver m_resolver {m_io};
 +        bool m_resolving = false;
@@ -137,7 +175,7 @@ index 4318735..1dd9f05 100644
      };
  #endif
  }
-@@ -98,12 +156,17 @@ void BitTorrent::SessionImpl::refreshAutoStun()
+@@ -98,12 +186,17 @@ void BitTorrent::SessionImpl::refreshAutoStun()
  {
  #ifdef TORRENT_HAS_AUTOSTUN
      const auto cfg = AutoStun::config();
@@ -158,46 +196,52 @@ index 4318735..1dd9f05 100644
          });
  #endif
  }
-diff --git a/src/base/bittorrent/biglybtpunch.h b/src/base/bittorrent/biglybtpunch.h
+diff --git a/src/base/bittorrent/biglybtpunch.cpp b/src/base/bittorrent/biglybtpunch.cpp
 new file mode 100644
-index 0000000..80a3fc6
+index 0000000..677dc3a
 --- /dev/null
-+++ b/src/base/bittorrent/biglybtpunch.h
-@@ -0,0 +1,363 @@
-+#pragma once
++++ b/src/base/bittorrent/biglybtpunch.cpp
+@@ -0,0 +1,850 @@
++#include "biglybtpunch.h"
 +
 +#include <algorithm>
-+#include <chrono>
-+#include <functional>
 +#include <utility>
-+
++#include <libtorrent/bdecode.hpp>
 +#include <QCryptographicHash>
 +#include <QDataStream>
 +#include <QDateTime>
 +#include <QIODevice>
-+#include <QList>
-+#include <QMap>
-+#include <QSet>
 +
-+#include "stunmessage.h"
++using namespace std::chrono_literals;
 +
-+// Initiator side of BiglyBT's DHTNATPuncherImpl, on the Azureus IPv4 DHT.
-+// One bounded lookup per listener. All calls run on libtorrent's network thread.
-+class BiglyBTPunch
++namespace
 +{
 +    using Endpoint = AutoStun::Endpoint;
-+    using Clock = std::chrono::steady_clock;
-+    using Sender = std::function<void(quint32, int, const char *, int)>;
-+    enum Action : quint32 { FindNode = 1028, FindValue = 1030, Error = 1032, Data = 1035 };
-+    static constexpr quint8 Version = 51;
 +
-+    static QByteArray hash(const QByteArray &bytes)
++    // DHTUDPPacketHelper, Azureus main network (0). v51 supports the
++    // restricted IPv4 node ID and optional Vivaldi coordinates.
++    enum Action : quint32 { Ping = 1024, Store = 1026, FindNode = 1028, FindValue = 1030, Error = 1032, Data = 1035 };
++    constexpr quint8 Version = 51;
++    constexpr int ContactSize = 9;
++    constexpr int ValueSize = 12 + 2 + 10 + ContactSize + 3;
++
++    QByteArray hash(const QByteArray &bytes)
 +    {
 +        return QCryptographicHash::hash(bytes, QCryptographicHash::Sha1);
 +    }
 +
++    const QByteArray Handler = hash("Aelitis:NATPuncher:TransferHandlerKey");
++    const QByteArray PeerData = "11:client_datad9:_travreasi1ee";
++
++    QByteArray callKey()
++    {
++        quint32 words[5];
++        QRandomGenerator::system()->fillRange(words);
++        return QByteArray(reinterpret_cast<const char *>(words), sizeof(words));
++    }
++
 +    // DHTUDPUtils.getNodeID, PROTOCOL_VERSION_RESTRICT_ID3.
-+    static QByteArray nodeId(const Endpoint ep)
++    QByteArray nodeId(const Endpoint ep)
 +    {
 +        const quint64 ip = ep.ip;
 +        const quint64 low = (((ip & 255) << 8) | (ep.port % 5)) % 50;
@@ -205,7 +249,20 @@ index 0000000..80a3fc6
 +        return hash(QByteArray::number(((ip & 0xffff0000) << 8) | mid));
 +    }
 +
-+    static bool valid(const Endpoint ep)
++    QByteArray publishKey(const Endpoint ep)
++    {
++        return hash(nodeId(ep) + ":DHTNATPuncher");
++    }
++
++    QByteArray distance(const Endpoint ep, const QByteArray &key)
++    {
++        auto id = nodeId(ep);
++        for (int i = 0; i < 20; ++i)
++            id[i] = id[i] ^ key[i];
++        return id;
++    }
++
++    bool valid(const Endpoint ep)
 +    {
 +        const QHostAddress addr(ep.ip);
 +        return (ep.port >= 1024) && (ep.port <= 65535) && addr.isGlobal()
@@ -216,316 +273,929 @@ index 0000000..80a3fc6
 +            && ((ep.ip >> 24) != 0) && ((ep.ip >> 24) < 224);
 +    }
 +
-+    static Endpoint address(QDataStream &in)
++    quint64 socketKey(const Endpoint ep)
 +    {
-+        quint8 size = 0;
-+        quint32 ip = 0;
-+        quint16 port = 0;
-+        in >> size;
-+        if (size != 4)
-+            in.setStatus(QDataStream::ReadCorruptData);
-+        in >> ip >> port;
-+        return {ip, port};
++        return (quint64(ep.ip) << 16) | quint16(ep.port);
 +    }
 +
-+    static Endpoint contact(QDataStream &in)
++    QByteArray targetName(const Endpoint ep)
 +    {
-+        quint8 type = 0, version = 0;
-+        in >> type >> version;
-+        const auto ep = address(in);
-+        return ((type == 1) && (version >= Version) && valid(ep)) ? ep : Endpoint {};
++        return '/' + QHostAddress(ep.ip).toString().toLatin1() + ':' + QByteArray::number(ep.port);
 +    }
 +
-+    QByteArray request(Action action, quint64 connection) const
++    QByteArray address(const Endpoint ep)
 +    {
-+        QByteArray packet;
-+        QDataStream out(&packet, QIODevice::WriteOnly);
-+        out << connection << quint32(action) << m_transaction << Version << quint8(0xff)
-+            << quint32(0) << Version << quint8(4) << m_local.ip << quint16(m_local.port)
-+            << m_instance << QDateTime::currentMSecsSinceEpoch() << quint8(0);
-+        return packet;
++        QByteArray bytes;
++        QDataStream out(&bytes, QIODevice::WriteOnly);
++        out << quint8(4) << ep.ip << quint16(ep.port);
++        return bytes;
 +    }
 +
-+    QByteArray transfer(const QByteArray &key, const QByteArray &body, int ack = 0) const
++    QByteArray contact(const Endpoint ep)
 +    {
-+        auto packet = request(Data, m_connection);
-+        QDataStream out(&packet, QIODevice::Append);
-+        out << quint8(ack ? 3 : 2) << quint8(20);
-+        out.writeRawData(m_handler.constData(), 20);
-+        out << quint8(key.size());
-+        out.writeRawData(key.constData(), key.size());
-+        out << quint32(0) << quint32(ack ? ack : body.size()) << quint32(body.size()) << quint16(body.size());
-+        packet += body;
-+        return packet;
++        return QByteArray(1, 1) + char(Version) + address(ep);
 +    }
 +
-+    void addContacts(QDataStream &in)
++    Endpoint readAddress(const char *p)
 +    {
-+        quint16 count = 0;
-+        in >> count;
-+        for (int i = 0; (i < std::min<int>(count, 32)) && (in.status() == QDataStream::Ok); ++i)
++        if (*p != 4)
++            return {};
++        return {qFromBigEndian<quint32>(p + 1), qFromBigEndian<quint16>(p + 5)};
++    }
++
++    Endpoint readContact(const char *p)
++    {
++        if ((p[0] != 1) || (quint8(p[1]) < Version))
++            return {};
++        const auto ep = readAddress(p + 2);
++        return valid(ep) ? ep : Endpoint {};
++    }
++
++    QByteArray publishValue(const Endpoint local, const Endpoint relay)
++    {
++        QByteArray bytes;
++        QDataStream out(&bytes, QIODevice::WriteOnly);
++        const qint64 now = QDateTime::currentMSecsSinceEpoch();
++        out << quint32(now / 1000) << now << quint16(10) << quint8(0);
++        bytes += contact(relay);
++        bytes += contact(local);
++        bytes += QByteArray::fromHex("0001ff"); // single value, one hour, default replication
++        return bytes;
++    }
++
++    // Requests start with connection ID, action, transaction ID. Replies
++    // move the connection ID after the transaction ID.
++    QByteArray requestTag(const QByteArray &packet)
++    {
++        return packet.mid(12, 4) + packet.left(8);
++    }
++
++    QByteArray reply(const QByteArray &packet, quint32 action, quint32 instance)
++    {
++        QByteArray bytes;
++        QDataStream out(&bytes, QIODevice::WriteOnly);
++        out << action;
++        out.writeRawData(requestTag(packet).constData(), 12);
++        out << Version << quint8(0xff) << quint32(0) << instance << quint8(0);
++        return bytes;
++    }
++
++    QByteArray field(const libtorrent::bdecode_node &dict, const char *name)
++    {
++        const auto bytes = dict.dict_find_string_value(name);
++        return QByteArray(bytes.data(), bytes.size());
++    }
++}
++
++BiglyBTPunch::BiglyBTPunch(const Endpoint local, const bool impliedPort)
++    : m_local {valid(local) ? local.ip : 0, local.port}
++    , m_impliedPort(impliedPort)
++    , m_routable(valid(local))
++{
++}
++
++bool BiglyBTPunch::start(const Endpoint target, std::function<void(int)> retry, const Time now)
++{
++    if (m_retry || (now < m_next) || !valid(target) || (target.ip == m_local.ip))
++        return false;
++
++    m_next = now + 60s;
++    m_retry = std::move(retry);
++    m_target = target;
++    m_lookup = {};
++    m_lookup.key = publishKey(target);
++    m_lookup.expires = now + 45s;
++    m_punch = {};
++    m_directPort = m_reportedPort = 0;
++    return true;
++}
++
++void BiglyBTPunch::queue(const Endpoint to, const QByteArray &bytes)
++{
++    if (valid(to) && (m_queue.size() < 48))
++        m_queue.append(Packet {to, bytes});
++}
++
++QByteArray BiglyBTPunch::request(const quint32 action, quint64 connection) const
++{
++    if (!connection)
++        connection = QRandomGenerator::system()->generate64() | (quint64(1) << 63);
++
++    QByteArray packet;
++    QDataStream out(&packet, QIODevice::WriteOnly);
++    out << connection << action << QRandomGenerator::global()->generate() << Version << quint8(0xff)
++        << quint32(0) << Version << quint8(4) << m_local.ip << quint16(m_local.port)
++        << m_instance << QDateTime::currentMSecsSinceEpoch() << quint8(0);
++    return packet;
++}
++
++// DHTTransferHandler acknowledges a complete PT_WRITE_REQUEST on its original
++// connection. An RPC reply is another write with a fresh ID and the same key.
++void BiglyBTPunch::transfer(const Endpoint to, const QByteArray &key, const QByteArray &body,
++                           const quint64 connection, const int ack)
++{
++    auto packet = request(Data, connection);
++    QDataStream out(&packet, QIODevice::Append);
++    out << quint8(ack ? 3 : 2) << quint8(20);
++    out.writeRawData(Handler.constData(), 20);
++    out << quint8(key.size());
++    out.writeRawData(key.constData(), key.size());
++    out << quint32(0) << quint32(ack ? ack : body.size()) << quint32(body.size()) << quint16(body.size());
++    packet += body;
++    queue(to, packet);
++}
++
++void BiglyBTPunch::search(Lookup &lookup, const QList<quint32> &seeds, const Time now)
++{
++    if ((now < lookup.deadline) && (now < lookup.expires))
++        return;
++
++    const bool publishing = (&lookup == &m_publication);
++    const bool exhausted = (now >= lookup.expires) || (lookup.queries >= 16)
++        || (lookup.bootstrap && (lookup.seedIndex >= 3))
++        || (!lookup.bootstrap && (lookup.candidates.isEmpty() || (publishing && (lookup.closest.size() >= 10))));
++    if (exhausted)
++    {
++        if (!publishing)
++            m_retry = {};
++        else
 +        {
-+            const auto ep = contact(in);
-+            if (!ep.ip || m_seen.contains(ep.ip))
-+                continue;
-+            m_seen.insert(ep.ip);
-+            auto distance = nodeId(ep);
-+            for (int j = 0; j < 20; ++j)
-+                distance[j] = distance[j] ^ m_key[j];
-+            m_nodes.insert(distance, ep);
-+        }
-+    }
-+
-+    bool readTransfer(const QByteArray &packet)
-+    {
-+        // ACT_DATA is itself a request. The response uses a new connection ID
-+        // and echoes the random call key, not the original transaction ID.
-+        if ((packet.size() < 100) || (packet[16] != Version) || (packet[23] != 4)
-+            || (packet.mid(18, 4) != QByteArray(4, 0)) || (packet[43] != 2)
-+            || (packet[44] != 20) || (packet.mid(45, 20) != m_handler))
-+            return false;
-+        if ((packet[65] != 20) || (packet.mid(66, 20) != m_call))
-+            return false;
-+
-+        const auto body = packet.mid(100);
-+        const char *lengths = packet.constData() + 86;
-+        if (qFromBigEndian<quint32>(lengths) || (qFromBigEndian<quint32>(lengths + 4) != body.size())
-+            || (qFromBigEndian<quint32>(lengths + 8) != body.size())
-+            || (qFromBigEndian<quint16>(lengths + 12) != body.size()))
-+            return false;
-+
-+        m_connection = qFromBigEndian<quint64>(packet.constData());
-+        m_ack = transfer(m_call, {}, body.size());
-+        // PeerNATTraverser returns an empty client_data dictionary.
-+        const QByteArray prefix = "d11:client_datade2:oki1e4:porti";
-+        if (body.startsWith(prefix) && body.endsWith("e4:typei3ee"))
-+        {
-+            const auto port = body.mid(prefix.size(), body.size() - prefix.size() - 11).toInt();
-+            if (valid({m_target.ip, port}))
++            lookup.key.clear();
++            m_refresh = now + 1min;
++            m_candidates.clear();
++            for (const Node &node : std::as_const(lookup.closest))
 +            {
-+                m_target.port = port;
-+                m_success = true;
++                if (node.endpoint != m_relay)
++                    m_candidates.append(node.endpoint);
 +            }
++            if (m_relay.ip)
++                publish(now);
 +        }
++        lookup.tag.clear();
++        return;
++    }
++
++    if (lookup.bootstrap)
++    {
++        if (seeds.isEmpty())
++            return;
++        lookup.remote = {seeds.at(lookup.seedIndex++ % seeds.size()), 6881};
++        if (!valid(lookup.remote))
++            return;
++    }
++    else
++        lookup.remote = lookup.candidates.take(lookup.candidates.firstKey());
++
++    const bool findNodes = publishing || lookup.bootstrap;
++    auto packet = request(findNodes ? FindNode : FindValue);
++    packet += char(20);
++    // BiglyBT's bootstrap service only accepts queries for the caller's ID.
++    packet += lookup.bootstrap ? nodeId(m_local) : lookup.key;
++    if (findNodes)
++    {
++        // BiglyBT selects rendezvous candidates from its routable history.
++        QDataStream out(&packet, QIODevice::Append);
++        out << quint32(m_routable) << quint32(0);
++    }
++    else
++        packet += QByteArray::fromHex("0001");
++    lookup.tag = requestTag(packet);
++    lookup.deadline = now + (lookup.bootstrap ? 5s : 2s);
++    ++lookup.queries;
++    queue(lookup.remote, packet);
++}
++
++bool BiglyBTPunch::lookupReply(Lookup &lookup, const quint32 action, const QByteArray &payload, const Time now)
++{
++    const bool publishing = (&lookup == &m_publication);
++    const auto from = lookup.remote;
++    const char *p = payload.constData();
++    if (action == Error)
++    {
++        if ((payload.size() != 11) || (qFromBigEndian<quint32>(p) != 1))
++            return false;
++        const auto observed = readAddress(p + 4);
++        if (!valid(observed))
++            return false;
++
++        // ET_ORIGINATOR_ADDRESS_WRONG reports the public transport address.
++        // Match libtorrent's BEP 5 implied_port when no explicit port
++        // was advertised. The mapping to the relay can still be different.
++        if (observed.ip != m_local.ip)
++        {
++            m_local.ip = observed.ip;
++            m_routable = false;
++            if (m_impliedPort)
++                m_local.port = observed.port;
++            m_stores.clear();
++            m_bind = {};
++            m_relay = {};
++            m_candidates.clear();
++            m_refresh = now;
++            if (!m_publication.key.isEmpty())
++                m_publication.key = publishKey(m_local);
++            if (!lookup.bootstrap)
++                lookup.candidates.insert(QByteArray(20, 0), from);
++        }
++        lookup.tag.clear();
++        lookup.deadline = {};
 +        return true;
 +    }
 +
-+public:
-+    explicit BiglyBTPunch(int port) : m_local {0, port} {}
-+
-+    void start(Endpoint target, std::function<void(int)> retry)
++    int pos = 0;
++    if ((action == FindNode + 1) && (lookup.bootstrap || publishing))
 +    {
-+        const auto now = Clock::now();
-+        if (m_retry || (now < m_next) || !valid(target))
-+            return;
-+        m_next = now + std::chrono::seconds(60);
-+        m_retry = std::move(retry);
-+        m_target = target;
-+        m_key = hash(nodeId(target) + ":DHTNATPuncher");
-+        m_nodes.clear();
-+        m_seen.clear();
-+        m_budget = 16;
-+        m_seedIndex = 0;
-+        m_action = FindNode;
-+        m_deadline = {};
-+        m_success = false;
-+        m_inboundPort = 0;
-+        m_inboundAck.clear();
-+        m_ack.clear();
-+        m_call.clear();
-+    }
-+
-+    bool active() const { return bool(m_retry); }
-+    void cancel() { m_retry = {}; }
-+
-+    void tick(const Sender &send, const QList<quint32> &seeds)
-+    {
-+        using namespace std::chrono_literals;
-+        if (!m_retry)
-+            return;
-+        const auto now = Clock::now();
-+        if (!m_inboundAck.isEmpty())
-+        {
-+            send(m_target.ip, m_inboundPort, m_inboundAck.constData(), m_inboundAck.size());
-+            m_inboundAck.clear();
-+        }
-+        if (!m_ack.isEmpty())
-+        {
-+            send(m_remote.ip, m_remote.port, m_ack.constData(), m_ack.size());
-+            m_ack.clear();
-+            if (!m_success)
-+                return cancel();
-+
-+            m_connection = QRandomGenerator::system()->generate64() | (quint64(1) << 63);
-+            const auto tunnel = transfer({}, "d4:typei7ee");
-+            send(m_target.ip, m_inboundPort ? m_inboundPort : m_target.port, tunnel.constData(), tunnel.size());
-+            // RT_TUNNEL_INBOUND can arrive after the relay reply. Send the
-+            // outbound probe now and give the direct path time to respond.
-+            m_deadline = now + 3s;
-+        }
-+        if (m_success)
-+        {
-+            if (m_inboundPort || (now >= m_deadline))
-+                std::exchange(m_retry, {})(m_inboundPort ? m_inboundPort : m_target.port);
-+            return;
-+        }
-+        if (now < m_deadline)
-+            return;
-+        if ((--m_budget < 0) || ((m_action == Data) && !m_call.isEmpty()))
-+        {
-+            m_retry = {};
-+            return;
-+        }
-+
-+        auto *rng = QRandomGenerator::system();
-+        m_connection = rng->generate64() | (quint64(1) << 63);
-+        m_transaction = rng->generate();
-+        m_deadline = now + 2s;
-+        QByteArray packet;
-+        if (m_action == Data)
-+        {
-+            for (int i = 0; i < 5; ++i)
-+            {
-+                const auto random = rng->generate();
-+                m_call.append(reinterpret_cast<const char *>(&random), 4);
-+            }
-+            const QByteArray endpoint = '/' + QHostAddress(m_target.ip).toString().toLatin1() + ':' + QByteArray::number(m_target.port);
-+            packet = transfer(m_call, "d11:client_datad9:_travreasi1ee6:target"
-+                + QByteArray::number(endpoint.size()) + ':' + endpoint + "4:typei2ee");
-+            m_deadline = now + 30s;
-+        }
-+        else
-+        {
-+            const bool bootstrap = (m_action == FindNode);
-+            if (!bootstrap && m_nodes.isEmpty())
-+            {
-+                m_retry = {};
-+                return;
-+            }
-+            if (bootstrap)
-+            {
-+                // Rotate on timeout. DNS results are scoped to this attempt.
-+                if (seeds.isEmpty())
-+                    return cancel();
-+                m_remote = {seeds.at(m_seedIndex++ % seeds.size()), 6881};
-+                if (!valid(m_remote))
-+                    return;
-+            }
-+            else
-+                m_remote = m_nodes.take(m_nodes.firstKey());
-+            packet = request(m_action, m_connection);
-+            packet += char(20);
-+            packet += bootstrap ? nodeId(m_local) : m_key;
-+            packet += bootstrap ? QByteArray(8, 0) : QByteArray::fromHex("0001");
-+            if (bootstrap)
-+                m_deadline = now + 5s;
-+        }
-+        send(m_remote.ip, m_remote.port, packet.constData(), packet.size());
-+    }
-+
-+    bool receive(Endpoint from, const QByteArray &packet)
-+    {
-+        if (!m_retry || (packet.size() < 27) || (packet.size() > 1500))
++        if (payload.size() < 15)
 +            return false;
-+        // The target can send RT_TUNNEL_INBOUND before the relay replies.
-+        // Its observed source port takes precedence over the relay's estimate.
-+        if ((m_action == Data) && !m_call.isEmpty() && !m_inboundPort
-+            && (from.ip == m_target.ip) && valid(from) && (packet.size() == 91)
-+            && (packet[16] == Version) && (packet[43] == 2) && (packet.mid(45, 20) == m_handler)
-+            && (packet.mid(65) == QByteArray::fromHex("00000000000000000b0000000b000b") + "d4:typei6ee"))
++        pos = 13; // store token, node status, estimated size, Vivaldi count
++        for (int i = 0; i < quint8(p[12]); ++i)
 +        {
-+            m_inboundPort = from.port;
-+            m_connection = qFromBigEndian<quint64>(packet.constData());
-+            m_inboundAck = transfer({}, {}, 11);
++            if (pos + 2 > payload.size())
++                return false;
++            pos += 2 + quint8(p[pos + 1]);
++        }
++    }
++    else if ((action == FindValue + 1) && !publishing && !lookup.bootstrap)
++    {
++        if (payload.size() < 4)
++            return false;
++        if (p[1])
++        {
++            // One DHTTransportValue with format 0 and a UDP rendezvous contact.
++            if ((payload.size() < 5 + ValueSize) || !qFromBigEndian<quint16>(p + 3)
++                || (qFromBigEndian<quint16>(p + 17) != 10) || p[19])
++                return false;
++            const auto relay = readContact(p + 20);
++            if (!relay.ip || (readContact(p + 29) != m_target) || (relay.ip == m_local.ip))
++                return false;
++
++            const auto target = targetName(m_target);
++            m_punch = {relay, callKey(), now + 30s};
++            transfer(relay, m_punch.key, "d" + PeerData + "6:target"
++                + QByteArray::number(target.size()) + ':' + target + "4:typei2ee");
++            lookup.tag.clear();
 +            return true;
 +        }
-+        if (from != m_remote)
-+            return false;
-+        if (m_action == Data)
-+            return !m_success && m_ack.isEmpty() && !m_call.isEmpty() && readTransfer(packet);
++        pos = 2;
++    }
++    else
++        return false;
 +
-+        QDataStream in(packet);
-+        quint32 action = 0, transaction = 0, network = 0;
-+        quint64 connection = 0;
-+        quint8 version = 0, vendor = 0;
-+        in >> action >> transaction >> connection >> version >> vendor >> network;
-+        if ((transaction != m_transaction) || (connection != m_connection) || network || (version != Version))
-+            return false;
-+        in.skipRawData(5); // instance and flags
-+        if (action == Error)
++    if (pos + 2 > payload.size())
++        return false;
++    const int count = qFromBigEndian<quint16>(p + pos);
++    pos += 2;
++    if ((count > 64) || (pos + count * ContactSize > payload.size()))
++        return false;
++    if (!lookup.bootstrap)
++    {
++        if (publishing)
++            lookup.closest.insert(distance(from, lookup.key), Node {from, qFromBigEndian<quint32>(p)});
++        m_nodes.removeAll(from);
++        m_nodes.prepend(from);
++        if (m_nodes.size() > 32)
++            m_nodes.removeLast();
++    }
++    for (int i = 0; i < count; ++i)
++    {
++        const auto ep = readContact(p + pos + i * ContactSize);
++        if (!ep.ip || (ep.ip == m_local.ip) || lookup.visited.contains(ep.ip))
++            continue;
++        lookup.visited.insert(ep.ip);
++        lookup.candidates.insert(distance(ep, lookup.key), ep);
++    }
++    lookup.bootstrap = false;
++    lookup.tag.clear();
++    lookup.deadline = {};
++    return true;
++}
++
++bool BiglyBTPunch::dhtReply(const Endpoint from, const QByteArray &packet, const Time now)
++{
++    if ((packet.size() < 27) || (packet[16] != Version) || qFromBigEndian<quint32>(packet.constData() + 18))
++        return false;
++    const quint32 action = qFromBigEndian<quint32>(packet.constData());
++    const auto tag = packet.mid(4, 12);
++    if (action == Ping + 1)
++    {
++        for (int i = 0; i < m_challenges.size(); ++i)
 +        {
-+            quint32 error = 0;
-+            in >> error;
-+            const auto observed = address(in);
-+            if ((error == 1) && valid(observed) && (observed.ip != m_local.ip))
++            const auto &challenge = m_challenges.at(i);
++            if ((challenge.caller.peer == from) && (challenge.tag == tag) && (now < challenge.caller.deadline))
 +            {
-+                m_local = observed;
-+                m_nodes.insert(m_key, from);
++                confirm(m_challenges.takeAt(i), now);
++                return true;
 +            }
 +        }
-+        else if (action == m_action + 1)
++        return false;
++    }
++    if (action == Store + 1)
++    {
++        if ((m_stores.value(tag) != from) || (packet.size() < 29) || (packet[27] != 1))
++            return false;
++        m_stores.remove(tag);
++        m_refresh = now + 10min;
++        return true;
++    }
++    if (m_retry && (from == m_lookup.remote) && (tag == m_lookup.tag))
++        return lookupReply(m_lookup, action, packet.mid(27), now);
++    if ((from == m_publication.remote) && (tag == m_publication.tag))
++        return lookupReply(m_publication, action, packet.mid(27), now);
++    return false;
++}
++
++void BiglyBTPunch::publish(const Time now)
++{
++    // Use only the per-node anti-spoof tokens from this FIND_NODE traversal.
++    m_stores.clear();
++    m_refresh = now + 1min;
++    const auto key = publishKey(m_local);
++    const auto value = publishValue(m_local, m_relay);
++    for (const Node &node : std::as_const(m_publication.closest))
++    {
++        auto packet = request(Store);
++        QDataStream out(&packet, QIODevice::Append);
++        out << node.token << quint8(1) << quint8(20);
++        out.writeRawData(key.constData(), 20);
++        out << quint8(1) << quint16(1);
++        packet += value;
++        m_stores.insert(requestTag(packet), node.endpoint);
++        queue(node.endpoint, packet);
++        if (m_stores.size() == 5)
++            break;
++    }
++}
++
++void BiglyBTPunch::bind(const Time now)
++{
++    if (m_bind.peer.ip && (now >= m_bind.deadline))
++    {
++        if ((m_bind.peer == m_relay) && (++m_failures >= 2))
 +        {
-+            if (m_action == FindNode)
-+            {
-+                in.skipRawData(12); // anti-spoof token, status and size estimate
-+                quint8 positions = 0;
-+                in >> positions;
-+                while (positions-- && (in.status() == QDataStream::Ok))
-+                {
-+                    quint8 type = 0, size = 0;
-+                    in >> type >> size;
-+                    in.skipRawData(size);
-+                }
-+                addContacts(in);
-+                m_action = FindValue;
-+            }
-+            else
-+            {
-+                bool continuation = false, hit = false;
-+                in >> continuation >> hit;
-+                if (!hit)
-+                    addContacts(in);
-+                else
-+                {
-+                    quint8 diversification = 0, format = 0;
-+                    quint16 count = 0, size = 0;
-+                    in >> diversification >> count;
-+                    in.skipRawData(12); // value version and creation time
-+                    in >> size >> format;
-+                    const auto relay = contact(in);
-+                    const auto publisher = contact(in);
-+                    if (count && (size == 10) && !format && relay.ip && (publisher == m_target)
-+                        && (in.status() == QDataStream::Ok))
-+                    {
-+                        m_remote = relay;
-+                        m_action = Data;
-+                    }
-+                }
-+            }
++            m_stores.clear();
++            m_relay = {};
++            m_refresh = now;
++        }
++        m_bind = {};
++    }
++    if (m_bind.peer.ip || (m_relay.ip && (now < m_renew)))
++        return;
++
++    Endpoint next = m_relay;
++    if (!next.ip)
++    {
++        if (m_candidates.isEmpty() || !m_local.ip)
++            return;
++        next = m_candidates.takeFirst();
++    }
++    m_bind = {next, callKey(), now + 6s};
++    transfer(next, m_bind.key, "d4:typei0ee");
++}
++
++// Serve only IPv4 routing and NAT rendezvous records. Never accept arbitrary
++// user data, cache forwards or an announcement on another host's behalf.
++bool BiglyBTPunch::dhtRequest(const Endpoint from, const Endpoint advertised, const QByteArray &packet,
++                             const int offset, const Time now)
++{
++    const auto action = qFromBigEndian<quint32>(packet.constData() + 8);
++    const char *p = packet.constData() + offset;
++    const int size = int(packet.size()) - offset;
++    if ((action != Ping) && (action != Store) && (action != FindNode) && (action != FindValue))
++        return false;
++    if ((action == FindNode || action == FindValue) && ((size < ((action == FindNode) ? 29 : 23)) || (*p != 20)))
++        return false;
++    if (m_allowance <= 0)
++        return true;
++    --m_allowance;
++
++    if (advertised.ip != from.ip)
++    {
++        queue(from, reply(packet, Error, m_instance) + QByteArray::fromHex("00000001") + address(from));
++        return true;
++    }
++    auto response = reply(packet, action + 1, m_instance);
++    if (action == Ping)
++    {
++        response += char(0); // no Vivaldi coordinates
++    }
++    else if (action == Store)
++    {
++        if ((size != 29 + ValueSize) || (p[4] != 1) || (p[5] != 20) || (p[26] != 1)
++            || (qFromBigEndian<quint16>(p + 27) != 1))
++            return false;
++        const auto token = m_tokens.constFind(socketKey(from));
++        if ((token == m_tokens.cend()) || (token->expires <= now) || (token->value != qFromBigEndian<quint32>(p)))
++            return false;
++        const auto key = QByteArray(p + 6, 20);
++        const char *value = p + 29;
++        if ((qFromBigEndian<quint16>(value + 12) != 10) || value[14] || !readContact(value + 15).ip
++            || (readContact(value + 24) != advertised) || (key != publishKey(advertised))
++            || ((m_records.size() >= 64) && !m_records.contains(key)))
++            return false;
++        m_tokens.remove(socketKey(from));
++        m_records.insert(key, Record {QByteArray(value, ValueSize), now + 15min});
++        response += QByteArray::fromHex("0101");
++    }
++    else
++    {
++        const QByteArray key(p + 1, 20);
++        if (action == FindNode)
++        {
++            const auto token = QRandomGenerator::system()->generate();
++            if ((m_tokens.size() < 64) || m_tokens.contains(socketKey(from)))
++                m_tokens.insert(socketKey(from), Token {token, now + 2min});
++            QDataStream out(&response, QIODevice::Append);
++            out << token << quint32(m_routable) << quint32(0) << quint8(0);
 +        }
 +        else
-+            return false;
-+        m_deadline = {};
++        {
++            const auto it = m_records.constFind(key);
++            if ((it != m_records.cend()) && (now < it->expires))
++            {
++                queue(from, response + QByteArray::fromHex("0001010001") + it->value);
++                return true;
++            }
++            response += QByteArray::fromHex("0000");
++        }
++
++        // Keep unsolicited responses smaller than the request.
++        QMap<QByteArray, Endpoint> closest;
++        for (const auto ep : std::as_const(m_nodes))
++        {
++            if ((ep.ip != from.ip) && (ep.ip != m_local.ip))
++                closest.insert(distance(ep, key), ep);
++        }
++        const int count = std::min<int>(closest.size(), 3);
++        response += char(0);
++        response += char(count);
++        auto it = closest.cbegin();
++        for (int i = 0; i < count; ++i)
++            response += contact(*it++);
++        if (action == FindValue)
++            response += char(0);
++    }
++    queue(from, response);
++    return true;
++}
++
++void BiglyBTPunch::relayReply(Binding &binding, const bool ok)
++{
++    const auto &caller = binding.caller;
++    if (ok)
++        transfer(caller.peer, caller.key, "d11:client_datade2:oki1e4:porti"
++            + QByteArray::number(binding.transport.port) + "e4:typei3ee");
++    else
++        transfer(caller.peer, caller.key, "d2:oki0e4:typei3ee");
++    binding.caller = {};
++    binding.connectKey.clear();
++}
++
++void BiglyBTPunch::confirm(const Challenge &challenge, const Time now)
++{
++    const auto &caller = challenge.caller;
++    transfer(caller.peer, caller.key, {}, challenge.connection, challenge.length);
++    if (challenge.target.isEmpty())
++    {
++        // Like BiglyBT, index by the advertised contact, but send to the
++        // verified transport endpoint (the NAT can rewrite its port).
++        m_routable = true;
++        const auto name = targetName(challenge.advertised);
++        m_bindings.removeIf([&](auto it) { return (it->transport == caller.peer) && (it.key() != name); });
++        auto it = m_bindings.find(name);
++        if ((it == m_bindings.end()) && (m_bindings.size() >= 8))
++        {
++            transfer(caller.peer, caller.key, "d2:oki0e4:typei1ee");
++            return;
++        }
++        if (it == m_bindings.end())
++            it = m_bindings.insert(name, Binding {});
++        if ((it->transport != caller.peer) && !it->connectKey.isEmpty())
++            relayReply(*it, false);
++        it->transport = caller.peer;
++        it->expires = now + 5min;
++        transfer(caller.peer, caller.key, "d2:oki1e4:porti"
++            + QByteArray::number(challenge.advertised.port) + "e4:typei1ee");
++        return;
++    }
++
++    auto it = m_bindings.find(challenge.target);
++    if ((it == m_bindings.end()) || (it->expires <= now) || !it->connectKey.isEmpty()
++        || (now < it->nextPunch) || (it->transport.ip == caller.peer.ip))
++    {
++        transfer(caller.peer, caller.key, "d2:oki0e4:typei3ee");
++        return;
++    }
++    it->caller = caller;
++    it->caller.deadline = now + 12s;
++    it->connectKey = callKey();
++    it->nextPunch = now + 2s;
++    transfer(it->transport, it->connectKey, "d" + PeerData + "6:origin9:" + contact(challenge.advertised)
++        + "4:porti" + QByteArray::number(caller.peer.port) + "e4:typei4ee");
++}
++
++bool BiglyBTPunch::readTransfer(const Endpoint from, const Endpoint advertised, const QByteArray &packet,
++                                const int offset, const Time now)
++{
++    const char *p = packet.constData() + offset;
++    const int size = int(packet.size()) - offset;
++    if ((size < 37) || ((p[0] != 2) && (p[0] != 3)) || (p[1] != 20)
++        || (QByteArray::fromRawData(p + 2, 20) != Handler))
++        return false;
++
++    const int keySize = quint8(p[22]);
++    if (((keySize != 0) && (keySize != 20)) || (size < 37 + keySize))
++        return false;
++    if (p[0] == 3) // transport ACK, not an RPC result
++    {
++        if (!keySize && (from == m_inbound) && (m_probeId == qFromBigEndian<quint64>(packet.constData())))
++            m_probeId = 0;
 +        return true;
 +    }
 +
++    const char *lengths = p + 23 + keySize;
++    const int length = size - 37 - keySize;
++    if ((length <= 0) || (length > 512) || qFromBigEndian<quint32>(lengths)
++        || (qFromBigEndian<quint32>(lengths + 4) != quint32(length))
++        || (qFromBigEndian<quint32>(lengths + 8) != quint32(length))
++        || (qFromBigEndian<quint16>(lengths + 12) != length))
++        return false;
++
++    libtorrent::error_code ec;
++    const auto msg = libtorrent::bdecode({lengths + 14, length}, ec, nullptr, 4, 32);
++    if (ec || (msg.type() != libtorrent::bdecode_node::dict_t) || (msg.data_section().size() != length))
++        return false;
++    const auto type = msg.dict_find_int_value("type", -1);
++    const auto port = msg.dict_find_int_value("port", 0);
++    const bool ok = msg.dict_find_int_value("ok") == 1;
++    const QByteArray key(p + 23, keySize);
++    if ((type == 2) || (type == 4))
++    {
++        // Only NATTraverser.TRAVERSE_REASON_PEER_DATA. Do not proxy arbitrary
++        // client data, generic messaging or _notunnel calls.
++        const auto data = msg.dict_find_dict("client_data");
++        if (!data || (data.dict_size() != 1) || (data.dict_find_int_value("_travreas") != 1))
++            return false;
++    }
++    if ((type == 6) || (type == 7))
++    {
++        if (keySize || (msg.dict_size() != 1))
++            return false;
++    }
++    else if (!keySize)
++        return false;
++
++    const auto ack = [&]
++    {
++        transfer(from, key, {}, qFromBigEndian<quint64>(packet.constData()), length);
++    };
++    switch (type)
++    {
++    case 0: // RT_BIND_REQUEST
++    case 2: // RT_PUNCH_REQUEST
++    {
++        if (!m_local.ip || (m_allowance <= 0) || (m_challenges.size() >= 8))
++            return false;
++        const auto target = field(msg, "target");
++        if ((type == 0) ? (msg.dict_size() != 1) : (!target.startsWith('/') || (target.size() > 22)))
++            return false;
++        for (const auto &pending : std::as_const(m_challenges))
++        {
++            if (pending.caller.peer.ip == from.ip)
++                return true;
++        }
++
++        // Verify return reachability before allocating a binding or asking a
++        // third party to send a probe. Never use a caller-supplied source IP.
++        --m_allowance;
++        const auto ping = request(Ping);
++        m_challenges.append(Challenge {{from, key, now + 5s}, advertised, requestTag(ping), target,
++            qFromBigEndian<quint64>(packet.constData()), length});
++        queue(from, ping);
++        return true;
++    }
++    case 1: // RT_BIND_REPLY
++        if ((m_bind.peer != from) || (m_bind.key != key) || (now >= m_bind.deadline))
++            return false;
++        ack();
++        m_bind = {};
++        if (!ok)
++        {
++            if (from == m_relay)
++            {
++                m_relay = {};
++                m_stores.clear();
++                m_refresh = now;
++            }
++            return true;
++        }
++        m_failures = 0;
++        m_renew = now + 50s;
++        if (m_relay != from)
++        {
++            m_relay = from;
++            publish(now);
++        }
++        return true;
++
++    case 3: // RT_PUNCH_REPLY
++        if (!m_retry || (from != m_punch.peer) || (key != m_punch.key) || (now >= m_punch.deadline))
++            return false;
++        ack();
++        if (m_reportedPort)
++            return true;
++        if (!ok || (port < 1024) || (port > 65535))
++        {
++            m_retry = {};
++            return true;
++        }
++        m_reportedPort = int(port);
++        m_punch.deadline = now + 3s;
++        transfer({m_target.ip, m_directPort ? m_directPort : m_reportedPort}, {}, "d4:typei7ee");
++        return true;
++
++    case 4: // RT_CONNECT_REQUEST
++    {
++        if ((from != m_relay) || (now < m_nextConnect) || (port < 1024) || (port > 65535))
++            return false;
++        const auto origin = field(msg, "origin");
++        if (origin.size() != ContactSize)
++            return false;
++        auto peer = readContact(origin.constData());
++        if (!peer.ip || (peer.ip == m_local.ip) || (peer.ip == from.ip))
++            return false;
++
++        peer.port = int(port);
++        m_nextConnect = now + 1s;
++        m_inbound = peer;
++        m_probeExpiry = now + 10s;
++        m_probeId = QRandomGenerator::system()->generate64() | (quint64(1) << 63);
++        ack();
++        transfer(peer, {}, "d4:typei6ee", m_probeId);
++        transfer(from, key, "d11:client_datade2:oki1e4:typei5ee");
++        return true;
++    }
++    case 5: // RT_CONNECT_REPLY
++        for (auto &binding : m_bindings)
++        {
++            if ((binding.transport == from) && (binding.connectKey == key)
++                && (now < binding.caller.deadline) && (now < binding.expires))
++            {
++                ack();
++                relayReply(binding, ok);
++                return true;
++            }
++        }
++        return false;
++
++    case 6: // RT_TUNNEL_INBOUND may precede or follow the relay's reply.
++        if (!m_retry || (from.ip != m_target.ip) || m_punch.key.isEmpty() || (now >= m_punch.deadline))
++            return false;
++        if (!m_directPort)
++        {
++            m_directPort = from.port;
++            ack();
++        }
++        return true;
++
++    case 7: // RT_TUNNEL_OUTBOUND
++        if ((from.ip != m_inbound.ip) || (now >= m_probeExpiry))
++            return false;
++        ack();
++        // The first probe may have hit a closed NAT mapping. A single
++        // repeat now lets the initiator observe our direct port in time.
++        if (m_probeId)
++            transfer(from, {}, "d4:typei6ee", m_probeId);
++        m_inbound = {};
++        return true;
++
++    case 10: // RT_CLOSE_REQUEST from the currently registered relay
++        if (from != m_relay)
++            return false;
++        m_relay = {};
++        m_bind = {};
++        m_stores.clear();
++        m_refresh = now;
++        ack();
++        transfer(from, key, "d2:oki1e4:typei11ee");
++        return true;
++
++    default:
++        return false;
++    }
++}
++
++bool BiglyBTPunch::receive(const Endpoint from, const QByteArray &packet, const Time now)
++{
++    if ((packet.size() < 27) || (packet.size() > 1500) || !valid(from) || (from.ip == m_local.ip))
++        return false;
++    const char *p = packet.constData();
++    if (!(quint8(p[0]) & 0x80))
++        return dhtReply(from, packet, now);
++
++    const int offset = (quint8(p[16]) >= 53) ? 44 : 43;
++    if ((packet.size() < offset) || (quint8(p[16]) < Version) || (quint8(p[16]) > 54)
++        || qFromBigEndian<quint32>(p + 18) || (quint8(p[22]) < Version) || (p[23] != 4))
++        return false;
++    const auto advertised = readAddress(p + 23);
++    if (qFromBigEndian<quint32>(p + 8) == Data)
++    {
++        if ((advertised.ip != from.ip) || !valid(advertised))
++            return false;
++        return readTransfer(from, advertised, packet, offset, now);
++    }
++    return dhtRequest(from, advertised, packet, offset, now);
++}
++
++void BiglyBTPunch::maintain(const Time now)
++{
++    if (now >= m_refill)
++    {
++        m_allowance = 12;
++        m_refill = now + 1s;
++        m_tokens.removeIf([now](auto it) { return it->expires <= now; });
++        m_records.removeIf([now](auto it) { return it->expires <= now; });
++        m_challenges.removeIf([now](const Challenge &c) { return c.caller.deadline <= now; });
++        for (auto &binding : m_bindings)
++        {
++            if (!binding.connectKey.isEmpty() && (now >= binding.caller.deadline))
++                relayReply(binding, false);
++        }
++        m_bindings.removeIf([now](auto it) { return it->expires <= now; });
++    }
++    if ((now >= m_refresh) && m_publication.key.isEmpty())
++    {
++        m_publication = {};
++        m_publication.expires = now + 45s;
++        m_publication.key = publishKey(m_local);
++        m_stores.clear();
++    }
++}
++
++void BiglyBTPunch::tick(const Sender &send, const QList<quint32> &seeds, const Time now)
++{
++    maintain(now);
++    if (!m_publication.key.isEmpty())
++        search(m_publication, seeds, now);
++    bind(now);
++
++    if (m_retry && m_punch.key.isEmpty())
++        search(m_lookup, seeds, now);
++    for (const auto &packet : std::as_const(m_queue))
++        send(packet.to.ip, packet.to.port, packet.bytes.constData(), packet.bytes.size());
++    m_queue.clear();
++
++    if (m_retry && !m_punch.key.isEmpty())
++    {
++        if (m_reportedPort && (m_directPort || (now >= m_punch.deadline)))
++            std::exchange(m_retry, {})(m_directPort ? m_directPort : m_reportedPort);
++        else if (now >= m_punch.deadline)
++            m_retry = {};
++    }
++}
+diff --git a/src/base/bittorrent/biglybtpunch.h b/src/base/bittorrent/biglybtpunch.h
+new file mode 100644
+index 0000000..1902b18
+--- /dev/null
++++ b/src/base/bittorrent/biglybtpunch.h
+@@ -0,0 +1,139 @@
++#pragma once
++
++#include <chrono>
++#include <functional>
++#include <QList>
++#include <QMap>
++#include <QSet>
++
++#include "stunmessage.h"
++
++// One Azureus IPv4 NAT puncher per libtorrent listener. The network thread
++// owns all state, including the reply queue drained by tick().
++class BiglyBTPunch
++{
++    using Endpoint = AutoStun::Endpoint;
++    using Clock = std::chrono::steady_clock;
++    using Time = Clock::time_point;
++    using Sender = std::function<void(quint32, int, const char *, int)>;
++
++public:
++    explicit BiglyBTPunch(Endpoint local, bool impliedPort);
++    bool start(Endpoint target, std::function<void(int)> retry, Time now = Clock::now());
++    void tick(const Sender &send, const QList<quint32> &seeds, Time now = Clock::now());
++    bool receive(Endpoint from, const QByteArray &packet, Time now = Clock::now());
++
 +private:
++    struct Packet
++    {
++        Endpoint to;
++        QByteArray bytes;
++    };
++
++    struct Node
++    {
++        Endpoint endpoint;
++        quint32 token;
++    };
++
++    struct Lookup
++    {
++        QByteArray key;
++        QMap<QByteArray, Endpoint> candidates;
++        QSet<quint32> visited;
++        QMap<QByteArray, Node> closest;
++        Endpoint remote;
++        QByteArray tag;
++        Time deadline {}, expires {};
++        int queries = 0;
++        int seedIndex = 0;
++        bool bootstrap = true;
++    };
++
++    struct Call
++    {
++        Endpoint peer;
++        QByteArray key;
++        Time deadline {};
++    };
++
++    struct Challenge
++    {
++        Call caller;
++        Endpoint advertised;
++        QByteArray tag;
++        QByteArray target;
++        quint64 connection;
++        int length;
++    };
++
++    struct Binding
++    {
++        Endpoint transport;
++        Time expires;
++        Time nextPunch {};
++        Call caller;
++        QByteArray connectKey;
++    };
++
++    struct Token
++    {
++        quint32 value;
++        Time expires;
++    };
++
++    struct Record
++    {
++        QByteArray value;
++        Time expires;
++    };
++
++    void queue(Endpoint to, const QByteArray &bytes);
++    QByteArray request(quint32 action, quint64 connection = 0) const;
++    void transfer(Endpoint to, const QByteArray &key, const QByteArray &body, quint64 connection = 0, int ack = 0);
++    bool readTransfer(Endpoint from, Endpoint advertised, const QByteArray &packet, int offset, Time now);
++    void confirm(const Challenge &challenge, Time now);
++    void relayReply(Binding &binding, bool ok);
++    void maintain(Time now);
++    void bind(Time now);
++    void publish(Time now);
++
++    void search(Lookup &lookup, const QList<quint32> &seeds, Time now);
++    bool lookupReply(Lookup &lookup, quint32 action, const QByteArray &payload, Time now);
++    bool dhtRequest(Endpoint from, Endpoint advertised, const QByteArray &packet, int offset, Time now);
++    bool dhtReply(Endpoint from, const QByteArray &packet, Time now);
++
 +    const quint32 m_instance = QRandomGenerator::global()->generate();
-+    const QByteArray m_handler = hash("Aelitis:NATPuncher:TransferHandlerKey");
-+    Endpoint m_local, m_target, m_remote;
-+    QMap<QByteArray, Endpoint> m_nodes;
-+    QSet<quint32> m_seen;
-+    QByteArray m_key, m_call, m_ack;
-+    Action m_action = FindNode;
-+    quint32 m_transaction = 0;
-+    quint64 m_connection = 0;
-+    Clock::time_point m_deadline, m_next;
++    Endpoint m_local;
++    const bool m_impliedPort;
++    bool m_routable;
++    QList<Packet> m_queue;
++    QList<Endpoint> m_nodes;
++    QList<Challenge> m_challenges;
++    QMap<QByteArray, Binding> m_bindings;
++    QMap<QByteArray, Record> m_records;
++    QMap<quint64, Token> m_tokens;
++    QMap<QByteArray, Endpoint> m_stores;
++    Time m_refill {};
++    int m_allowance = 0;
++
++    // Registration and outbound peer lookup must not overwrite each other's
++    // transaction IDs, timers or call keys.
++    Lookup m_publication;
++    QList<Endpoint> m_candidates;
++    Endpoint m_relay;
++    Call m_bind;
++    Time m_refresh {}, m_renew {}, m_nextConnect {};
++    Endpoint m_inbound;
++    quint64 m_probeId = 0;
++    Time m_probeExpiry {};
++    int m_failures = 0;
++
++    Lookup m_lookup;
++    Endpoint m_target;
++    Call m_punch;
 +    std::function<void(int)> m_retry;
-+    QByteArray m_inboundAck;
-+    int m_inboundPort = 0;
-+    int m_budget = 0;
-+    int m_seedIndex = 0;
-+    bool m_success = false;
++    Time m_next {};
++    int m_directPort = 0;
++    int m_reportedPort = 0;
 +};
 diff --git a/src/base/bittorrent/session.h b/src/base/bittorrent/session.h
 index e7f35a3..912e006 100644
@@ -595,7 +1265,7 @@ index 74eabc7..5e36493 100644
          CachedSettingValue<QString> m_webTorrentSTUNServer;
          CachedSettingValue<bool> m_isDHTEnabled;
 diff --git a/src/gui/advancedsettings.cpp b/src/gui/advancedsettings.cpp
-index fc2c957..460382b 100644
+index fc2c957..b191f97 100644
 --- a/src/gui/advancedsettings.cpp
 +++ b/src/gui/advancedsettings.cpp
 @@ -178,6 +178,7 @@ namespace
@@ -615,11 +1285,12 @@ index fc2c957..460382b 100644
      session->setDHTBootstrapNodes(m_lineEditDHTBootstrapNodes.text());
  #if LIBTORRENT_VERSION_NUM >= 20100
      // STUN server for WebTorrent NAT traversal
-@@ -1033,6 +1034,9 @@ void AdvancedSettings::loadAdvancedSettings()
+@@ -1033,6 +1034,10 @@ void AdvancedSettings::loadAdvancedSettings()
      m_spinBoxMaxOutstandingBlockRequests.setValue(session->maxOutstandingBlockRequests());
      addRow(MAX_OUTSTANDING_BLOCK_REQUESTS, (tr("Maximum outstanding block requests from a peer") + u' ' + makeLink(u"https://www.libtorrent.org/reference-Settings.html#max_allowed_in_request_queue", u"(?)"))
              , &m_spinBoxMaxOutstandingBlockRequests);
 +    m_checkBoxBiglyBTHolePunch.setChecked(session->isBiglyBTHolePunchEnabled());
++    m_checkBoxBiglyBTHolePunch.setToolTip(tr("Publish a rendezvous contact on the BiglyBT DHT and help other peers connect. Torrent data is never relayed."));
 +    addRow(BIGLYBT_HOLE_PUNCH, tr("Enable BiglyBT DHT hole punching"), &m_checkBoxBiglyBTHolePunch);
 +
      // DHT bootstrap nodes
@@ -660,7 +1331,7 @@ index fee4bd8..85cd88e 100644
          session->setDHTBootstrapNodes(it.value().toString());
      // STUN server for WebTorrent NAT traversal
 diff --git a/src/webui/www/private/views/preferences.html b/src/webui/www/private/views/preferences.html
-index b727fbd..b8f6fd0 100644
+index b727fbd..aaddf94 100644
 --- a/src/webui/www/private/views/preferences.html
 +++ b/src/webui/www/private/views/preferences.html
 @@ -2061,6 +2061,14 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
@@ -669,7 +1340,7 @@ index b727fbd..b8f6fd0 100644
                  </tr>
 +                <tr>
 +                    <td>
-+                        <label for="biglybtHolePunch">QBT_TR(Enable BiglyBT DHT hole punching)QBT_TR[CONTEXT=AdvancedSettings]</label>
++                        <label for="biglybtHolePunch" title="QBT_TR(Publish a rendezvous contact on the BiglyBT DHT and help other peers connect. Torrent data is never relayed.)QBT_TR[CONTEXT=AdvancedSettings]">QBT_TR(Enable BiglyBT DHT hole punching)QBT_TR[CONTEXT=AdvancedSettings]</label>
 +                    </td>
 +                    <td>
 +                        <input type="checkbox" id="biglybtHolePunch">

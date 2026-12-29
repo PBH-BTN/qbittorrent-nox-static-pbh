@@ -138,6 +138,25 @@ NAS 服务脚本的本机环境模拟、静态探针封装测试与真实 NAS �
 - `ext_raw_peer_name_client`：原始扩展握手 `v` 字节的 Base64；没有提供时为空。
 - `ext_peer_info`：当前 LT 版本/ABI 可用的 `peer_info` 数据字段，flags 等位集为数字；`time_duration` 字段为毫秒，端点为 `{address, port}`，pieces 为布尔数组，pid 为 Base64。不伪造当前 ABI 中不存在的字段。
 
+## BiglyBT DHT 打洞
+
+桌面版和 WebUI 在 **高级** 选项中提供 `Enable BiglyBT DHT hole punching`，Web API 字段为 `biglybt_hole_punch`，默认开启。需要 DHT 和双向 µTP，使用 IPv4 监听套接字。关闭该选项或启用代理、匿名模式会停止服务。AutoSTUN 可独立开关。
+
+- **主动端** 在有元数据的公开种子连接失败后，按对端的 IP 和端口查找其发布的中间节点，协调打洞并用同一套接字重试 µTP。每个监听接口每分钟至多发起一次。
+- **被动端** 通过 `dht.biglybt.com:6881` 引导进入 Azureus DHT，向中间节点注册并发布联系信息，每 50 秒续期。只处理当前中间节点发来的对端连接请求。
+- **中间节点** 验证请求方能否收到回包，仅向已绑定的目标发送连接通知。每个监听接口最多保留 8 个绑定，5 分钟未续期即失效。中间节点不转发种子数据。
+
+即使没有活动下载，启用期间也会进行引导、注册和维护。DHT 节点与中间节点可以看到公网端点，协调报文不包含种子哈希。关闭后远端记录按各自的有效期过期。对端的发现端口与发布端口不一致、UDP 被阻断或 NAT 映射随目的地址变化时，打洞可能失败。
+
+检出补丁源码后，使用已安装的 Qt 6、libtorrent 和 C++20 编译器运行离线测试。测试在进程内交换报文，不接入公网。
+
+```bash
+src="qbittorrent-$(head -n 1 shield-versions)/src/base/bittorrent"
+read -r -a flags <<< "$(pkg-config --cflags --libs Qt6Core Qt6Network libtorrent-rasterbar)"
+c++ -std=c++20 -I"$src" tests/biglybt-punch.cpp "$src/biglybtpunch.cpp" "${flags[@]}" -o .work/biglybt-punch-test
+.work/biglybt-punch-test
+```
+
 ## AutoSTUN
 
 在原生桌面版 **工具 → 选项 → AutoSTUN** 或 WebUI 设置的 AutoSTUN 选项卡中启用。默认关闭，适用于允许外部新连接的 IPv4 NAT。开启后会直接访问配置的服务器，服务器能看到出口地址。代理和匿名模式下暂停，I2P 和 IPv6 不使用这些映射。映射成功只表示取得了外部端点，公网入站还取决于 NAT 过滤和防火墙。
