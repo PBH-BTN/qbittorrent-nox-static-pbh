@@ -1,5 +1,5 @@
 diff --git a/include/libtorrent/aux_/session_impl.hpp b/include/libtorrent/aux_/session_impl.hpp
-index a98e00a..d0bddf2 100644
+index a98e00a..40ee96a 100644
 --- a/include/libtorrent/aux_/session_impl.hpp
 +++ b/include/libtorrent/aux_/session_impl.hpp
 @@ -222,6 +222,9 @@ namespace aux {
@@ -12,17 +12,19 @@ index a98e00a..d0bddf2 100644
  		// tcp_external_port and udp_external_port return the port which
  		// should be published to peers/trackers for this socket
  		// If there are active NAT mappings the return value will be
-@@ -568,6 +571,9 @@ namespace aux {
+@@ -568,6 +571,11 @@ namespace aux {
  			bool is_aborted() const override { return m_abort; }
  			bool is_paused() const { return m_paused; }
  
++			bool can_punch() const;
++			void try_biglybt(tcp::endpoint const& ep, biglybt_retry retry) override;
 +			autostun_factory stun_factory;
 +			void set_autostun(autostun_factory factory);
 +			void tick_autostun();
  			void pause();
  			void resume();
  
-@@ -716,6 +722,12 @@ namespace aux {
+@@ -716,6 +724,12 @@ namespace aux {
  			std::uint16_t ssl_listen_port(listen_socket_t* sock) const;
  
  			// used by the DHT tracker, returns a UDP listen port
@@ -35,6 +37,38 @@ index a98e00a..d0bddf2 100644
  			int get_listen_port(transport ssl, aux::listen_socket_handle const& s) override;
  			// used by peer connections, returns a TCP listen port
  			// or zero if no matching listen socket is found
+@@ -820,7 +834,8 @@ namespace aux {
+ 
+ 			// implements session_interface
+ 			tcp::endpoint bind_outgoing_socket(socket_type& s
+-				, address const& remote_address, error_code& ec) const override;
++				, address const& remote_address, error_code& ec
++				, listen_socket_handle const& punch_socket) const override;
+ 			bool verify_incoming_interface(address const& addr);
+ 			bool verify_bound_address(address const& addr, bool utp
+ 				, error_code& ec) override;
+diff --git a/include/libtorrent/aux_/session_interface.hpp b/include/libtorrent/aux_/session_interface.hpp
+index ea5ccde..57319bb 100644
+--- a/include/libtorrent/aux_/session_interface.hpp
++++ b/include/libtorrent/aux_/session_interface.hpp
+@@ -170,6 +170,8 @@ namespace aux {
+ 		virtual std::uint16_t session_time() const = 0;
+ 		virtual time_point session_start_time() const = 0;
+ 
++		using biglybt_retry = std::function<void(int, listen_socket_handle const&)>;
++		virtual void try_biglybt(tcp::endpoint const&, biglybt_retry) {}
+ 		virtual bool is_aborted() const = 0;
+ 		virtual int num_uploads() const = 0;
+ 		virtual bool preemptive_unchoke() const = 0;
+@@ -200,7 +202,7 @@ namespace aux {
+ 
+ 		// ask for which interface and port to bind outgoing peer connections on
+ 		virtual tcp::endpoint bind_outgoing_socket(socket_type& s, address const&
+-			remote_address, error_code& ec) const = 0;
++			remote_address, error_code& ec, listen_socket_handle const& punch_socket) const = 0;
+ 		virtual bool verify_bound_address(address const& addr, bool utp
+ 			, error_code& ec) = 0;
+ 
 diff --git a/include/libtorrent/kademlia/dht_observer.hpp b/include/libtorrent/kademlia/dht_observer.hpp
 index 3b49ab9..be775f6 100644
 --- a/include/libtorrent/kademlia/dht_observer.hpp
@@ -48,16 +82,37 @@ index 3b49ab9..be775f6 100644
  		virtual int get_listen_port(aux::transport ssl, aux::listen_socket_handle const& s) = 0;
  		virtual void get_peers(sha1_hash const& ih) = 0;
  		virtual void outgoing_get_peers(sha1_hash const& target
+diff --git a/include/libtorrent/peer_connection.hpp b/include/libtorrent/peer_connection.hpp
+index 307c436..0fb7bdf 100644
+--- a/include/libtorrent/peer_connection.hpp
++++ b/include/libtorrent/peer_connection.hpp
+@@ -40,6 +40,7 @@ POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include "libtorrent/config.hpp"
+ #include "libtorrent/peer_id.hpp"
++#include "libtorrent/aux_/listen_socket_handle.hpp"
+ #include "libtorrent/stat.hpp"
+ #include "libtorrent/alert.hpp"
+ #include "libtorrent/peer_request.hpp"
+@@ -1011,6 +1012,7 @@ namespace aux {
+ 		// if it ends up being bound to a different local IP, the connection
+ 		// is closed.
+ 		tcp::endpoint m_local;
++		aux::listen_socket_handle m_punch_socket;
+ 
+ 		// remote peer's id
+ 		peer_id m_peer_id;
 diff --git a/include/libtorrent/session_handle.hpp b/include/libtorrent/session_handle.hpp
-index 5728353..c1c6918 100644
+index 5728353..425d65a 100644
 --- a/include/libtorrent/session_handle.hpp
 +++ b/include/libtorrent/session_handle.hpp
-@@ -66,8 +66,27 @@ POSSIBILITY OF SUCH DAMAGE.
+@@ -66,8 +66,31 @@ POSSIBILITY OF SUCH DAMAGE.
  #include "libtorrent/extensions.hpp"
  #include "libtorrent/session_types.hpp" // for session_flags_t
  
 +#include <functional>
 +#define TORRENT_HAS_AUTOSTUN 1
++#define TORRENT_HAS_BIGLYBT 1
  namespace libtorrent {
  
 +	// One instance per IPv4 listener, called only on the network thread.
@@ -67,6 +122,9 @@ index 5728353..c1c6918 100644
 +		using sender = std::function<void(std::uint32_t, int, char const*, int)>;
 +		virtual void tick(sender const&, bool tcp, bool utp, bool dht) = 0;
 +		virtual bool receive(std::uint32_t, int, char const*, int) = 0;
++		virtual void punch(std::uint32_t, int, std::function<void(int)>) {}
++		virtual void set_punch_port(int, bool) {}
++		bool reuse_tcp = true;
 +		int tcp_port = 0;
 +		int udp_port = 0;
 +		int tracker_port = 0;
@@ -80,7 +138,7 @@ index 5728353..c1c6918 100644
  	struct torrent;
  
  #if TORRENT_ABI_VERSION == 1
-@@ -333,6 +352,7 @@ namespace libtorrent {
+@@ -333,6 +356,7 @@ namespace libtorrent {
  		// state. i.e. the session pause state is separate from the torrent pause
  		// state. A torrent is inactive if it is paused or if the session is
  		// paused.
@@ -88,6 +146,20 @@ index 5728353..c1c6918 100644
  		void pause();
  		void resume();
  		bool is_paused() const;
+diff --git a/include/libtorrent/torrent.hpp b/include/libtorrent/torrent.hpp
+index 3aa75b7..031e01d 100644
+--- a/include/libtorrent/torrent.hpp
++++ b/include/libtorrent/torrent.hpp
+@@ -695,7 +695,8 @@ namespace libtorrent {
+ #endif
+ 
+ 		void connect_to_url_seed(std::list<web_seed_t>::iterator);
+-		bool connect_to_peer(torrent_peer*, bool ignore_limit = false);
++		bool connect_to_peer(torrent_peer*, bool ignore_limit = false
++			, aux::listen_socket_handle const& punch_socket = {});
+ 
+ 		int priority() const;
+ #if TORRENT_ABI_VERSION == 1
 diff --git a/src/bt_peer_connection.cpp b/src/bt_peer_connection.cpp
 index 96695a5..9b95b78 100644
 --- a/src/bt_peer_connection.cpp
@@ -148,6 +220,48 @@ index 383f638..1249f9d 100644
  	if (listen_port == 0 && m_observer != nullptr)
  	{
  		listen_port = m_observer->get_listen_port(
+diff --git a/src/peer_connection.cpp b/src/peer_connection.cpp
+index 02ada6d..1806b6a 100644
+--- a/src/peer_connection.cpp
++++ b/src/peer_connection.cpp
+@@ -432,7 +432,7 @@ namespace libtorrent {
+ 		}
+ 
+ 		tcp::endpoint const bound_ip = m_ses.bind_outgoing_socket(m_socket
+-			, m_remote.address(), ec);
++			, m_remote.address(), ec, m_punch_socket);
+ #ifndef TORRENT_DISABLE_LOGGING
+ 		if (should_log(peer_log_alert::outgoing))
+ 		{
+@@ -4254,6 +4254,28 @@ namespace libtorrent {
+ 		}
+ #endif
+ 
++		// Azureus rendezvous is independent of BEP 55 and needs no swarm introducer.
++		if (t && m_peer_info && !m_holepunch_mode && t->valid_metadata()
++			&& !t->torrent_file().priv() && !t->is_paused() && !t->is_aborted())
++		{
++			m_ses.try_biglybt(remote(), [weak = m_torrent, ep = remote()]
++				(int port, aux::listen_socket_handle const& punch_socket)
++			{
++				auto const tor = weak.lock();
++				if (!tor || tor->is_paused() || tor->is_aborted() || tor->is_deleted()
++					|| !tor->valid_metadata() || tor->torrent_file().priv()) return;
++				auto const& cfg = tor->session().settings();
++				if (!cfg.get_bool(settings_pack::enable_outgoing_utp) || !tor->want_peers()
++					|| tor->session().num_connections() >= cfg.get_int(settings_pack::connections_limit)) return;
++				auto* p = tor->add_peer(tcp::endpoint(ep.address(), std::uint16_t(port)), peer_info::dht);
++				if (!p || p->connection || p->banned) return;
++				p->supports_utp = true;
++				tor->connect_to_peer(p, false, punch_socket);
++				tor->update_want_peers();
++				if (p->connection) p->connection->set_holepunch_mode();
++			});
++		}
++
+ 		disconnect(e, operation_t::connect, failure);
+ 	}
+ 
 diff --git a/src/session_handle.cpp b/src/session_handle.cpp
 index 3cc165c..6767395 100644
 --- a/src/session_handle.cpp
@@ -165,7 +279,7 @@ index 3cc165c..6767395 100644
  	{
  		async_call(&session_impl::pause);
 diff --git a/src/session_impl.cpp b/src/session_impl.cpp
-index 17ba1e3..471c3ef 100644
+index 17ba1e3..88ea649 100644
 --- a/src/session_impl.cpp
 +++ b/src/session_impl.cpp
 @@ -1313,7 +1313,17 @@ namespace {
@@ -197,23 +311,34 @@ index 17ba1e3..471c3ef 100644
  		else
  			return -1;
  	}
-@@ -2645,6 +2656,15 @@ namespace {
+@@ -2645,6 +2656,26 @@ namespace {
  					continue;
  				}
  
-+				if (stun_factory && buf.size() >= 20 && buf[0] == 1 && buf[1] == 1
-+					&& packet.from.address().is_v4())
++				if (stun_factory && buf.size() >= 20 && packet.from.address().is_v4())
 +				{
-+					auto const listener = ls.lock();
-+					if (listener && listener->stun && listener->stun->receive(
-+						packet.from.address().to_v4().to_uint(), packet.from.port()
-+						, buf.data(), int(buf.size()))) continue;
++					bool const stun = buf[0] == 1 && buf[1] == 1;
++					// Azureus replies start with the action. Requests have an
++					// eight-byte connection ID with the high bit set first.
++					bool const az = (buf[0] == 0 && buf[1] == 0 && buf[2] == 4
++							&& (buf[3] == 1 || buf[3] == 3 || buf[3] == 5 || buf[3] == 7 || buf[3] == 8))
++						|| ((buf[0] & 0x80) && buf[8] == 0 && buf[9] == 0 && buf[10] == 4
++							&& (buf[11] == 0 || buf[11] == 2 || buf[11] == 4 || buf[11] == 6 || buf[11] == 11));
++					if (stun || (az && can_punch()
++						&& !(m_ip_filter && (m_ip_filter->access(packet.from.address()) & ip_filter::blocked))
++						&& !(m_port_filter.access(packet.from.port()) & port_filter::blocked)))
++					{
++						auto const listener = ls.lock();
++						if (listener && listener->stun && listener->stun->receive(
++							packet.from.address().to_v4().to_uint(), packet.from.port()
++							, buf.data(), int(buf.size()))) continue;
++					}
 +				}
 +
  				// give the uTP socket manager first dibs on the packet. Presumably
  				// the majority of packets are uTP packets.
  				if (!mgr.incoming_packet(ls, packet.from, buf))
-@@ -3404,9 +3424,59 @@ namespace {
+@@ -3404,9 +3435,89 @@ namespace {
  		m_stat.received_synack(ipv6);
  	}
  
@@ -221,9 +346,9 @@ index 17ba1e3..471c3ef 100644
 +	{
 +#if defined(__linux__) && defined(SO_REUSEPORT)
 +		// Active and listening TCP sockets must both opt in to port reuse.
-+		if (sock && bool(stun) != bool(listener))
++		if (sock && (stun && stun->reuse_tcp) != (listener && listener->reuse_tcp))
 +		{
-+			int const enabled = listener ? 1 : 0;
++			int const enabled = listener && listener->reuse_tcp ? 1 : 0;
 +			::setsockopt(sock->native_handle(), SOL_SOCKET, SO_REUSEPORT
 +				, &enabled, sizeof(enabled));
 +		}
@@ -235,6 +360,31 @@ index 17ba1e3..471c3ef 100644
 +	{
 +		for (auto const& ls : m_listen_sockets) ls->set_stun({});
 +		stun_factory = std::move(factory);
++	}
++
++	bool session_impl::can_punch() const
++	{
++		return m_settings.get_int(settings_pack::proxy_type) == settings_pack::none
++			&& !m_settings.get_bool(settings_pack::anonymous_mode)
++			&& m_settings.get_bool(settings_pack::enable_dht)
++			&& m_settings.get_bool(settings_pack::enable_incoming_utp)
++			&& m_settings.get_bool(settings_pack::enable_outgoing_utp);
++	}
++
++	void session_impl::try_biglybt(tcp::endpoint const& ep, biglybt_retry retry)
++	{
++		if (!stun_factory || !ep.address().is_v4() || !can_punch()) return;
++		for (auto const& ls : m_listen_sockets)
++		{
++			if (!ls->stun || !ls->can_route(ep.address())) continue;
++			// Keep a weak handle: the listener owns this callback until it completes.
++			ls->stun->punch(ep.address().to_v4().to_uint(), ep.port()
++				, [socket = listen_socket_handle(ls), retry = std::move(retry)](int port)
++				{
++					if (socket) retry(port, socket);
++				});
++			break;
++		}
 +	}
 +
 +	void session_impl::tick_autostun()
@@ -255,9 +405,14 @@ index 17ba1e3..471c3ef 100644
 +			if (!ls->stun)
 +				ls->set_stun(stun_factory(addr.to_v4().to_uint(), ls->local_endpoint.port()
 +					, ls->udp_sock->sock.local_port(), ls->device));
++			int const announced = m_settings.get_int(settings_pack::announce_port);
++			int const port = announced ? announced : ls->udp_external_port();
++			ls->stun->set_punch_port(can_punch() ? port : 0, !announced);
 +			ls->stun->tick([&](std::uint32_t ip, int port, char const* data, int size)
 +			{
 +				error_code ec;
++				if (size >= 27 && ((m_ip_filter && (m_ip_filter->access(address_v4(ip)) & ip_filter::blocked))
++					|| (m_port_filter.access(std::uint16_t(port)) & port_filter::blocked))) return;
 +				ls->udp_sock->sock.send(udp::endpoint(address_v4(ip), std::uint16_t(port))
 +					, span<char const>(data, size), ec, {});
 +			}, m_settings.get_bool(settings_pack::enable_incoming_tcp)
@@ -273,7 +428,27 @@ index 17ba1e3..471c3ef 100644
  		m_stats_counters.inc_stats_counter(counters::on_tick_counter);
  
  		TORRENT_ASSERT(is_single_thread());
-@@ -5643,6 +5713,12 @@ namespace {
+@@ -5174,7 +5285,8 @@ namespace {
+ 	}
+ 
+ 	tcp::endpoint session_impl::bind_outgoing_socket(socket_type& s
+-		, address const& remote_address, error_code& ec) const
++		, address const& remote_address, error_code& ec
++		, listen_socket_handle const& punch_socket) const
+ 	{
+ 		tcp::endpoint bind_ep(address_v4(), 0);
+ 		if (m_settings.get_int(settings_pack::outgoing_port) > 0)
+@@ -5216,6 +5328,9 @@ namespace {
+ 			std::shared_ptr<listen_socket_t> match;
+ 			for (auto& ls : m_listen_sockets)
+ 			{
++				// Only the socket that punched the mapping can use it. If it
++				// has gone away, fail this retry instead of choosing a gateway.
++				if (punch_socket != listen_socket_handle{} && punch_socket != ls) continue;
+ 				// this is almost, but not quite, like can_route()
+ 				if (!(ls->flags & listen_socket_t::proxy)
+ 					&& is_v4(ls->local_endpoint) != remote_address.is_v4())
+@@ -5643,6 +5758,12 @@ namespace {
  
  	int session_impl::listen_port(transport const ssl, address const& local_addr)
  	{
@@ -286,3 +461,25 @@ index 17ba1e3..471c3ef 100644
  		auto socket = std::find_if(m_listen_sockets.begin(), m_listen_sockets.end()
  			, [&](std::shared_ptr<listen_socket_t> const& e)
  		{
+diff --git a/src/torrent.cpp b/src/torrent.cpp
+index ac194ef..e006a83 100644
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -7669,7 +7669,8 @@ namespace {
+ 	};
+ #endif
+ 
+-	bool torrent::connect_to_peer(torrent_peer* peerinfo, bool const ignore_limit)
++	bool torrent::connect_to_peer(torrent_peer* peerinfo, bool const ignore_limit
++		, aux::listen_socket_handle const& punch_socket)
+ 	{
+ 		TORRENT_ASSERT(is_single_thread());
+ 		INVARIANT_CHECK;
+@@ -7864,6 +7865,7 @@ namespace {
+ 			}
+ 			update_want_peers();
+ 			update_want_tick();
++			c->m_punch_socket = punch_socket;
+ 			c->start();
+ 
+ 			if (c->is_disconnecting()) return false;
