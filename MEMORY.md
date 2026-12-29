@@ -4,6 +4,7 @@
 
 ## PR #5 双向打洞和中间节点
 
+- 补充评审后，60 秒主动打洞间隔由监听器维护，AutoSTUN 更新端口不会重置计时。离线测试可指定检出的版本。Qt 6.8.3 和 Boost 1.86.0 下，两版 libtorrent 对应的 autostun.cpp、biglybtpunch.cpp 均通过 MinGW 语法检查。
 - 共享补丁 0020 及两版 libtorrent 的 autostun.patch 增加被动端和中间节点。现有高级选项统一控制三种角色。每个 IPv4 监听接口独立注册、发布、续期和验证请求方，最多服务 8 个绑定，不转发下载流量。
 - 默认跟随 DHT 的隐式 UDP 端口，显式宣告和 AutoSTUN 映射优先。关闭功能、DHT 或任一方向的 µTP 时丢弃会话状态。远端绑定和记录按期限失效。
 - qBittorrent 5.3.1 和 5.3.0 均能应用 20 个补丁，两版 libtorrent 原生补丁均通过应用与 session_impl.cpp 语法检查。tests/biglybt-punch.cpp 使用 Qt 和两版 libtorrent 的解码器通过离线三端测试，覆盖双向打洞、端口改写、首包丢失、拒绝未授权连接、续期和过期。测试未覆盖实际跨 NAT 下载。

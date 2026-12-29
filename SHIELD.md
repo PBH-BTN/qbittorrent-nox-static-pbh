@@ -148,10 +148,11 @@ NAS 服务脚本的本机环境模拟、静态探针封装测试与真实 NAS �
 
 即使没有活动下载，启用期间也会进行引导、注册和维护。DHT 节点与中间节点可以看到公网端点，协调报文不包含种子哈希。关闭后远端记录按各自的有效期过期。对端的发现端口与发布端口不一致、UDP 被阻断或 NAT 映射随目的地址变化时，打洞可能失败。
 
-检出补丁源码后，使用已安装的 Qt 6、libtorrent 和 C++20 编译器运行离线测试。测试在进程内交换报文，不接入公网。
+检出补丁源码后，使用已安装的 Qt 6、libtorrent 和 C++20 编译器运行离线测试。将 `ver` 设为已检出的版本（例如 `5.3.0` 或 `5.3.1`）。测试在进程内交换报文，不接入公网。
 
 ```bash
-src="qbittorrent-$(head -n 1 shield-versions)/src/base/bittorrent"
+ver=5.3.1
+src="qbittorrent-${ver}/src/base/bittorrent"
 read -r -a flags <<< "$(pkg-config --cflags --libs Qt6Core Qt6Network libtorrent-rasterbar)"
 c++ -std=c++20 -I"$src" tests/biglybt-punch.cpp "$src/biglybtpunch.cpp" "${flags[@]}" -o .work/biglybt-punch-test
 .work/biglybt-punch-test

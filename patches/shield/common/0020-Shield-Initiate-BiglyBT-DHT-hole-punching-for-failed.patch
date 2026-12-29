@@ -6,9 +6,9 @@ Subject: [PATCH] Shield: Initiate BiglyBT DHT hole punching for failed peers
 Register and publish the local rendezvous contact and accept incoming peer traversal via that contact. Coordinate punches for verified UDP bindings without relaying torrent traffic.
 ---
  src/base/CMakeLists.txt                      |   2 +
- src/base/bittorrent/autostun.cpp             | 103 ++-
- src/base/bittorrent/biglybtpunch.cpp         | 850 +++++++++++++++++++
- src/base/bittorrent/biglybtpunch.h           | 139 +++
+ src/base/bittorrent/autostun.cpp             | 109 ++-
+ src/base/bittorrent/biglybtpunch.cpp         | 849 +++++++++++++++++++
+ src/base/bittorrent/biglybtpunch.h           | 138 +++
  src/base/bittorrent/session.h                |   2 +
  src/base/bittorrent/sessionimpl.cpp          |  15 +
  src/base/bittorrent/sessionimpl.h            |   3 +
@@ -16,7 +16,7 @@ Register and publish the local rendezvous contact and accept incoming peer trave
  src/gui/advancedsettings.h                   |   1 +
  src/webui/api/appcontroller.cpp              |   4 +
  src/webui/www/private/views/preferences.html |  10 +
- 11 files changed, 1130 insertions(+), 6 deletions(-)
+ 11 files changed, 1134 insertions(+), 6 deletions(-)
  create mode 100644 src/base/bittorrent/biglybtpunch.cpp
  create mode 100644 src/base/bittorrent/biglybtpunch.h
 
@@ -34,7 +34,7 @@ index 5197a6d..eea535b 100644
      bittorrent/autostun.cpp
      bittorrent/autostunchannel.h
 diff --git a/src/base/bittorrent/autostun.cpp b/src/base/bittorrent/autostun.cpp
-index 4318735..80b3522 100644
+index 4318735..54e43fd 100644
 --- a/src/base/bittorrent/autostun.cpp
 +++ b/src/base/bittorrent/autostun.cpp
 @@ -2,10 +2,12 @@
@@ -70,15 +70,19 @@ index 4318735..80b3522 100644
          }
  
          ~Listener() override
-@@ -37,8 +45,50 @@ namespace
+@@ -37,8 +45,54 @@ namespace
              changed |= (tracker_port || dht_port);
          }
  
 +#ifdef TORRENT_HAS_BIGLYBT
 +        void punch(std::uint32_t ip, int port, std::function<void(int)> retry) override
 +        {
-+            if (m_punch && m_punch->start({ip, port}, std::move(retry)))
++            const auto now = Clock::now();
++            if (m_punch && (now >= m_nextPunch) && m_punch->start({ip, port}, std::move(retry), now))
++            {
++                m_nextPunch = now + 60s;
 +                m_resolveAt = {};
++            }
 +        }
 +
 +        void set_punch_port(int port, bool impliedPort) override
@@ -121,7 +125,7 @@ index 4318735..80b3522 100644
              m_http.tick(tcp, send);
              tcp_port = m_tcp.tick(tcp, send);
              udp_port = m_udp.tick(utp || dht, send);
-@@ -63,14 +113,52 @@ namespace
+@@ -63,14 +117,54 @@ namespace
  
          bool receive(std::uint32_t ip, int port, const char *buf, int size) override
          {
@@ -167,6 +171,8 @@ index 4318735..80b3522 100644
 +        int m_punchPort = 0;
 +        bool m_impliedPort = false;
 +        std::optional<BiglyBTPunch> m_punch;
++        // Keep the cooldown across AutoSTUN mapping changes.
++        Clock::time_point m_nextPunch {};
 +        Clock::time_point m_resolveAt {};
 +        asio::io_context m_io;
 +        Tcp::resolver m_resolver {m_io};
@@ -175,7 +181,7 @@ index 4318735..80b3522 100644
      };
  #endif
  }
-@@ -98,12 +186,17 @@ void BitTorrent::SessionImpl::refreshAutoStun()
+@@ -98,12 +192,17 @@ void BitTorrent::SessionImpl::refreshAutoStun()
  {
  #ifdef TORRENT_HAS_AUTOSTUN
      const auto cfg = AutoStun::config();
@@ -198,10 +204,10 @@ index 4318735..80b3522 100644
  }
 diff --git a/src/base/bittorrent/biglybtpunch.cpp b/src/base/bittorrent/biglybtpunch.cpp
 new file mode 100644
-index 0000000..677dc3a
+index 0000000..564f1d4
 --- /dev/null
 +++ b/src/base/bittorrent/biglybtpunch.cpp
-@@ -0,0 +1,850 @@
+@@ -0,0 +1,849 @@
 +#include "biglybtpunch.h"
 +
 +#include <algorithm>
@@ -356,10 +362,9 @@ index 0000000..677dc3a
 +
 +bool BiglyBTPunch::start(const Endpoint target, std::function<void(int)> retry, const Time now)
 +{
-+    if (m_retry || (now < m_next) || !valid(target) || (target.ip == m_local.ip))
++    if (m_retry || !valid(target) || (target.ip == m_local.ip))
 +        return false;
 +
-+    m_next = now + 60s;
 +    m_retry = std::move(retry);
 +    m_target = target;
 +    m_lookup = {};
@@ -1054,10 +1059,10 @@ index 0000000..677dc3a
 +}
 diff --git a/src/base/bittorrent/biglybtpunch.h b/src/base/bittorrent/biglybtpunch.h
 new file mode 100644
-index 0000000..1902b18
+index 0000000..492ebc6
 --- /dev/null
 +++ b/src/base/bittorrent/biglybtpunch.h
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,138 @@
 +#pragma once
 +
 +#include <chrono>
@@ -1193,7 +1198,6 @@ index 0000000..1902b18
 +    Endpoint m_target;
 +    Call m_punch;
 +    std::function<void(int)> m_retry;
-+    Time m_next {};
 +    int m_directPort = 0;
 +    int m_reportedPort = 0;
 +};
